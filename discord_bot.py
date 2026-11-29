@@ -196,6 +196,7 @@ IATA_TO_ICAO = {
     "EK": "UAE", "QR": "QTR", "EY": "ETD",
     # 貨物
     "FX": "FDX", "5X": "UPS", "KZ": "NCA", "CV": "CLX", "5Y": "GTI", "K4": "CKS",
+    "KD": "WGN",
 }
 _IATA_FLIGHT_RE = re.compile(r"^([A-Z0-9]{2})(\d{1,4}[A-Z]?)$")
 
@@ -1373,9 +1374,12 @@ def create_personal_fleet_destination_rule(user_id, airline_input, type_input, d
     airline = {
         "FEDEX": "FDX", "FEDEXEXPRESS": "FDX", "FEDERALEXPRESS": "FDX",
         "JAPANAIRLINES": "JAL", "ALLNIPPONAIRWAYS": "ANA",
+        "WESTERNGLOBAL": "WGN", "WESTERNGLOBALAIRLINES": "WGN",
     }.get(alias) or IATA_TO_ICAO.get(alias, alias)
+    if re.fullmatch(r"[A-Z0-9]{2}", airline):
+        return f"⚠️ IATAコード `{airline}` は未対応です。3文字のICAOコード（例: `WGN`）で入力してください。"
     if not re.fullmatch(r"[A-Z]{3}", airline):
-        return "⚠️ 航空会社を `FedEx`、`FDX`、`FX` のように入力してください。"
+        return "⚠️ 航空会社は3文字のICAOコード（例: `WGN`）か、対応するIATAコード・航空会社名で入力してください。"
     aircraft_type = normalize_destination_type(type_input)
     if not re.fullmatch(r"[A-Z][A-Z0-9]{1,3}", aircraft_type):
         return "⚠️ 機種を `MD-11` や `B77W` のように入力してください。"

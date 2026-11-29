@@ -390,6 +390,20 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(discord_bot.normalize_destination_type("773"), "B773")
             self.assertEqual(discord_bot.normalize_destination_type("77W"), "B77W")
 
+    def test_western_global_destination_accepts_iata_icao_and_name(self):
+        store = discord_bot.empty_destination_store()
+        with patch.object(discord_bot, "load_locked_json", return_value=store):
+            result = discord_bot.create_personal_fleet_destination_rule(123, "Kd", "MD-11", "Nrt")
+            self.assertIn("`WGN` ＋ `MD11` → `NRT`", result)
+            for airline in ("Wgn", "Western Global Airlines"):
+                result = discord_bot.create_personal_fleet_destination_rule(123, airline, "MD11", "NRT")
+                self.assertIn("登録済み", result)
+            result = discord_bot.create_personal_fleet_destination_rule(123, "ZZ", "MD-11", "NRT")
+            self.assertIn("IATAコード `ZZ` は未対応", result)
+            self.assertEqual(len(store["rules"]), 1)
+            self.assertEqual(store["rules"][0]["airline"], "WGN")
+            self.assertEqual(discord_bot.callsign_candidates("KD123"), ["WGN123", "KD123"])
+
     async def test_fleet_destination_uses_airport_fallback_and_notifies_only_for_match(self):
         store = discord_bot.empty_destination_store()
         route = {
