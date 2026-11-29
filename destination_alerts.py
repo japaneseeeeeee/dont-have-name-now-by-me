@@ -17,22 +17,32 @@ def normalize_airport(value):
     code = re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
     return code if AIRPORT_RE.fullmatch(code) else ""
 
-def add_rule(store, *, registration, icao24, aircraft_type, destination, owner_id, scope="server"):
+def add_rule(store, *, registration="", icao24="", aircraft_type, destination, owner_id, scope="server", airline=""):
     destination = normalize_airport(destination)
-    if not destination:
+    if not destination or (airline and (scope != "personal" or icao24)):
         return None, False
     normalized_icao = str(icao24 or "").strip().lower()
     owner_id = str(owner_id)
     for rule in store.setdefault("rules", []):
         if (rule.get("icao24") == normalized_icao
+                and rule.get("airline", "") == airline
+                and (not airline or rule.get("type") == aircraft_type)
                 and rule.get("destination") == destination
                 and rule.get("scope", "server") == scope
                 and str(rule.get("owner_id")) == owner_id):
             return rule, False
     rule = {"id": int(store.get("next_id", 1)), "registration": str(registration or normalized_icao).upper(), "icao24": normalized_icao, "type": aircraft_type or "不明", "destination": destination, "owner_id": owner_id, "scope": scope, "created_at": time.time()}
+    if airline:
+        rule["airline"] = airline
     store["next_id"] = rule["id"] + 1
     store["rules"].append(rule)
     return rule, True
+
+
+def format_rule_target(rule):
+    if rule.get("airline"):
+        return f"`{rule['airline']}` ＋ `{rule['type']}`"
+    return f"`{rule['registration']}`"
 
 def airport_codes(airport):
     if not isinstance(airport, dict):
@@ -46,7 +56,8 @@ def event_fingerprint(rule, aircraft, route):
     callsign = str(aircraft.get("flight") or "").strip().upper()
     origin = "/".join(sorted(airport_codes(route.get("origin"))))
     destination = "/".join(sorted(airport_codes(route.get("destination"))))
-    raw = f"{rule.get('scope', 'server')}|{rule.get('owner_id')}|{rule.get('id')}|{rule['icao24']}|{callsign}|{origin}|{destination}"
+    aircraft_icao = rule.get("icao24") or str(aircraft.get("hex") or "").strip().lower().lstrip("~")
+    raw = f"{rule.get('scope', 'server')}|{rule.get('owner_id')}|{rule.get('id')}|{aircraft_icao}|{callsign}|{origin}|{destination}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 def should_notify(notified, fingerprint, now=None):

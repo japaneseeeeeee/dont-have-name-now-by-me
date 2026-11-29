@@ -1252,6 +1252,11 @@ function personalModal(action) {
       textInput("aircraft", "機体（空白・カンマ区切り）", "例: A7-BBA, A7-BBC", true, 500),
       textInput("destination", "目的空港", "例: NRT / RJAA", true, 4),
     ] },
+    destination_fleet_add: { title: "航空会社＋機種の行き先監視", rows: [
+      textInput("airline", "航空会社名・ICAO・IATAコード", "例: FedEx / FDX / FX", true, 35),
+      textInput("aircraft_type", "機種コード", "例: MD-11 / MD11 / B77W", true, 20),
+      textInput("destination", "目的空港", "例: NRT / RJAA", true, 4),
+    ] },
     destination_remove: { title: "行き先の設定を一括削除", rows: [
       textInput("rule_id", "登録ID（空白・カンマ区切り）", "例: 1, 2, 3", true, 200),
     ] },
@@ -1450,7 +1455,7 @@ function handlePersonalPanelButton(interaction) {
       options: [
         ["aircraft", "機体通知", "登録機を全国で検知したら通知", "✈️"],
         ["region", "地域指定通知", "登録機を指定地方で検知したら通知", "📍"],
-        ["flight_route", "便・目的地通知", "登録機の行き先または便の機材を通知", "🧭"],
+        ["flight_route", "便・目的地通知", "機体の行き先や便の機材を通知", "🧭"],
         ["airport", "空港周辺通知", "指定空港の周辺で検知したら通知", "🏢"],
       ],
     },
@@ -1508,7 +1513,7 @@ function handlePersonalPanelButton(interaction) {
       "📖 **個人設定のボタン説明**\n" +
       "✈️ **全国で機体を監視**：登録機を日本国内のどこかで検出したら通知します。\n" +
       "📍 **地方限定で機体を監視**：登録機を選んだ地方で検出したときだけ通知します。例：JA738B＋九州。\n" +
-      "🧭 **便・目的地を監視**：登録機の行き先、または便名に入った機種を監視します。\n" +
+      "🧭 **便・目的地を監視**：機体番号や航空会社＋機種で行き先を監視したり、特定便の機材を監視したりできます。\n" +
       "🏢 **空港周辺を監視**：指定空港の周辺で対象機を検出したら通知します。\n" +
       "⚙️ **通知条件を確認・初期化**：現在の設定確認と共通の絞り込み条件を初期化します。\n" +
       "🔔 **機能ごとのON/OFF**：各通知メニューを開き、その機能のON/OFFボタンで変更します。\n" +
@@ -1541,10 +1546,10 @@ function handlePersonalPanelButton(interaction) {
     return json({ type: 4, data: { flags: 64, content:
       "🧭 **便・目的地の通知**\n" +
       "監視したい条件を選んでください。\n" +
-      "🌍 登録機の行き先：特定の登録機が指定空港へ向かうと通知\n" +
+      "🌍 行き先：機体番号または航空会社＋機種が一致し、指定空港へ向かうと通知\n" +
       "🔔 便名の機種：特定の便名に指定機種が入ると通知",
       components: [{ type: 1, components: [
-        { type: 2, style: 1, custom_id: "personal_panel:destination", emoji: { name: "🌍" }, label: "登録機の行き先を監視" },
+        { type: 2, style: 1, custom_id: "personal_panel:destination", emoji: { name: "🌍" }, label: "行き先を監視" },
         { type: 2, style: 1, custom_id: "personal_panel:equipment", emoji: { name: "🔔" }, label: "便名に入る機種を監視" },
       ] }],
     } });
@@ -1567,9 +1572,12 @@ function handlePersonalPanelButton(interaction) {
     ] } });
   }
   if (action === "destination") {
-    return json({ type: 4, data: { flags: 64, content: "🌍 **登録機の行き先を監視**", components: [
+    return json({ type: 4, data: { flags: 64, content: "🌍 **行き先を監視**\n登録機または航空会社＋機種を指定できます。", components: [
       { type: 1, components: [
         { type: 2, style: 3, custom_id: "personal_action|destination_add", emoji: { name: "🌍" }, label: "登録機＋到着空港を追加" },
+        { type: 2, style: 3, custom_id: "personal_action|destination_fleet_add", emoji: { name: "✈️" }, label: "航空会社＋機種＋到着空港を追加" },
+      ] },
+      { type: 1, components: [
         { type: 2, style: 1, custom_id: "personal_action|destination_list", emoji: { name: "📋" }, label: "行き先の設定を見る" },
         { type: 2, style: 4, custom_id: "personal_action|destination_remove", emoji: { name: "🗑️" }, label: "行き先の設定を削除" },
         { type: 2, style: 2, custom_id: "personal_action|destination_toggle", emoji: { name: "🔔" }, label: "行き先監視をON/OFF" },
@@ -1589,7 +1597,7 @@ function handlePersonalPanelButton(interaction) {
 
 function handlePersonalPanelAction(interaction) {
   const action = String(interaction.data.custom_id || "").split("|")[1] || "";
-  if (["aircraft_add", "aircraft_remove", "region_add", "region_remove", "destination_add", "destination_remove", "airport_add", "airport_remove", "equipment_add", "equipment_remove"].includes(action)) {
+  if (["aircraft_add", "aircraft_remove", "region_add", "region_remove", "destination_add", "destination_fleet_add", "destination_remove", "airport_add", "airport_remove", "equipment_add", "equipment_remove"].includes(action)) {
     return json({ type: 9, data: personalModal(action) });
   }
   if (["aircraft_list", "region_list", "destination_list", "airport_list", "equipment_list", "aircraft_toggle", "region_toggle", "destination_toggle", "airport_toggle", "equipment_toggle", "summary", "settings_toggle", "filters_reset"].includes(action)) {
@@ -1611,6 +1619,7 @@ function personalModalSubmit(interaction) {
     region_add: [values.aircraft, values.region],
     region_remove: [values.aircraft, values.region],
     destination_add: [values.aircraft, values.destination],
+    destination_fleet_add: [values.airline, values.aircraft_type, values.destination],
     destination_remove: [values.rule_id],
     airport_add: [values.airport, values.radius || "50"],
     airport_remove: [values.airport],

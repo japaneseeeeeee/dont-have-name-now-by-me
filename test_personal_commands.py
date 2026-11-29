@@ -377,6 +377,69 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(store["notified"]), 1)
         self.assertEqual(store.get("pending"), {})
 
+    def test_fleet_destination_registration_normalizes_codes_and_deduplicates(self):
+        store = discord_bot.empty_destination_store()
+        with patch.object(discord_bot, "load_locked_json", return_value=store):
+            result = discord_bot.create_personal_fleet_destination_rule(123, "FedEx", "MD-11", "NRT")
+            self.assertIn("`FDX` ＋ `MD11`", result)
+            result = discord_bot.create_personal_fleet_destination_rule(123, "FX", "MD11F", "NRT")
+            self.assertIn("登録済み", result)
+            self.assertEqual(len(store["rules"]), 1)
+            self.assertEqual(store["rules"][0]["scope"], "personal")
+            self.assertEqual(store["rules"][0]["icao24"], "")
+            self.assertEqual(discord_bot.normalize_destination_type("773"), "B773")
+            self.assertEqual(discord_bot.normalize_destination_type("77W"), "B77W")
+
+    async def test_fleet_destination_uses_airport_fallback_and_notifies_only_for_match(self):
+        store = discord_bot.empty_destination_store()
+        route = {
+            "origin": {"iata_code": "TPE", "latitude": 25.0797, "longitude": 121.2342},
+            "destination": {
+                "iata_code": "NRT", "icao_code": "RJAA",
+                "latitude": 35.7720, "longitude": 140.3929,
+            },
+        }
+        fedex = {
+            "hex": "abc123", "r": "N123FE", "flight": "FDX101", "t": "MD11",
+            "lat": 33, "lon": 136, "alt_baro": 27000, "baro_rate": -400, "track": 55,
+        }
+        def load(path, default):
+            return store if path == discord_bot.DESTINATION_ALERTS_PATH else {}
+
+        with (
+            patch.object(discord_bot, "load_locked_json", side_effect=load),
+            patch.object(discord_bot, "save_locked_json"),
+            patch.object(discord_bot, "adsb_lookup", side_effect=discord_bot.AdsbUnavailableError),
+            patch.object(discord_bot, "fetch_destination_area_aircraft", return_value=[
+                fedex,
+                {**fedex, "hex": "abc124", "flight": "UPS101"},
+                {**fedex, "hex": "abc125", "flight": "FDX102", "t": "B77L"},
+                {**fedex, "hex": "abc126", "flight": "FDX103", "alt_baro": "ground"},
+                {**fedex, "hex": "abc127", "flight": "FDX104"},
+            ]) as fetch_area,
+            patch.object(discord_bot, "fetch_route", side_effect=lambda value: route if value == "FDX101" else {
+                **route, "destination": {**route["destination"], "iata_code": "HND", "icao_code": "RJTT"},
+            }) as fetch_route,
+            patch.object(discord_bot, "fetch_destination_callsign_evidence", return_value={}),
+            patch.object(discord_bot.bot, "is_ready", return_value=True),
+            patch.object(discord_bot.bot, "is_closed", return_value=False),
+            patch.object(discord_bot.bot, "fetch_user", AsyncMock(return_value=AsyncMock())) as fetch_user,
+        ):
+            discord_bot.create_personal_fleet_destination_rule(123, "FedEx", "MD-11", "RJAA")
+            await discord_bot._destination_alert_dispatch_once()
+            fetch_user.assert_not_awaited()
+            await discord_bot._destination_alert_dispatch_once()
+            fetch_user.assert_awaited_once_with(123)
+            dm = fetch_user.return_value.send
+            dm.assert_awaited_once()
+            embed = dm.await_args.kwargs["embed"]
+            self.assertIn("RJAA", embed.title)
+            self.assertIn("`N123FE`", [field.value for field in embed.fields])
+            await discord_bot._destination_alert_dispatch_once()
+            dm.assert_awaited_once()
+        fetch_area.assert_called_with(35.7720, 140.3929)
+        self.assertEqual({call.args[0] for call in fetch_route.call_args_list}, {"FDX101", "FDX104"})
+
     async def test_equipment_dispatch_survives_unexpected_error(self):
         with (
             patch.object(

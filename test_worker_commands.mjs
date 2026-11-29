@@ -776,9 +776,34 @@ response = worker.handlePersonalPanelButton({
   message: { id: "panel-message" },
 });
 responseBody = await response.json();
-assert.match(responseBody.data.content, /登録機の行き先を監視/);
+assert.match(responseBody.data.content, /行き先を監視/);
 assert.match(JSON.stringify(responseBody.data.components), /登録機＋到着空港を追加/);
+assert.match(JSON.stringify(responseBody.data.components), /personal_action\|destination_fleet_add/);
 assert.match(JSON.stringify(responseBody.data.components), /personal_action\|destination_toggle/);
+
+response = worker.handlePersonalPanelAction({
+  user: { id: "123" },
+  data: { custom_id: "personal_action|destination_fleet_add" },
+});
+responseBody = await response.json();
+assert.equal(responseBody.type, 9);
+assert.equal(responseBody.data.custom_id, "personal_modal|destination_fleet_add");
+assert.deepEqual(responseBody.data.components.map(row => row.components[0].custom_id),
+  ["airline", "aircraft_type", "destination"]);
+
+response = worker.personalModalSubmit({
+  user: { id: "123" },
+  data: {
+    custom_id: "personal_modal|destination_fleet_add",
+    components: [
+      { components: [{ custom_id: "airline", value: "FedEx" }] },
+      { components: [{ custom_id: "aircraft_type", value: "MD-11" }] },
+      { components: [{ custom_id: "destination", value: "NRT" }] },
+    ],
+  },
+});
+responseBody = await response.json();
+assert.match(responseBody.data.content, /__PERSONAL_PANEL__\|123\|destination_fleet_add\|FedEx\|MD-11\|NRT/);
 
 response = worker.handlePersonalPanelButton({
   user: { id: "123" },
