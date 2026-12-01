@@ -423,7 +423,9 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(discord_bot, "load_locked_json", side_effect=load),
             patch.object(discord_bot, "save_locked_json"),
-            patch.object(discord_bot, "adsb_lookup", side_effect=discord_bot.AdsbUnavailableError),
+            patch.object(discord_bot, "adsb_lookup", return_value=[
+                {**fedex, "hex": "abc124", "flight": "UPS101"},
+            ]),
             patch.object(discord_bot, "fetch_destination_area_aircraft", return_value=[
                 fedex,
                 {**fedex, "hex": "abc124", "flight": "UPS101"},
@@ -440,10 +442,13 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             patch.object(discord_bot.bot, "fetch_user", AsyncMock(return_value=AsyncMock())) as fetch_user,
         ):
             discord_bot.create_personal_fleet_destination_rule(123, "FedEx", "MD-11", "RJAA")
+            rule = store["rules"][0]
             await discord_bot._destination_alert_dispatch_once()
             fetch_user.assert_not_awaited()
+            self.assertIn("再確認中（空港周辺も確認）", discord_bot.format_personal_destination_rule(rule, True))
             await discord_bot._destination_alert_dispatch_once()
             fetch_user.assert_awaited_once_with(123)
+            self.assertIn("DM送信済み", discord_bot.format_personal_destination_rule(rule, True))
             dm = fetch_user.return_value.send
             dm.assert_awaited_once()
             embed = dm.await_args.kwargs["embed"]
@@ -453,6 +458,36 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             dm.assert_awaited_once()
         fetch_area.assert_called_with(35.7720, 140.3929)
         self.assertEqual({call.args[0] for call in fetch_route.call_args_list}, {"FDX101", "FDX104"})
+
+    async def test_registration_destination_displays_fallback_and_unavailable_states(self):
+        store = discord_bot.empty_destination_store()
+        rule, _ = discord_bot.add_destination_rule(
+            store, registration="B-18007", icao24="899020", aircraft_type="B77W",
+            destination="NRT", owner_id=123, scope="personal",
+        )
+        aircraft = {"hex": "899020", "lat": 35.0, "lon": 140.0, "flight": "CAL104", "alt_baro": 12000}
+        def load(path, default):
+            return store if path == discord_bot.DESTINATION_ALERTS_PATH else {}
+
+        with (
+            patch.object(discord_bot, "load_locked_json", side_effect=load),
+            patch.object(discord_bot, "save_locked_json"),
+            patch.object(discord_bot, "adsb_lookup", side_effect=discord_bot.AdsbUnavailableError),
+            patch.object(discord_bot, "fetch_destination_area_aircraft", return_value=[]) as nearby,
+            patch.object(discord_bot, "fetch_route", return_value=None),
+            patch.object(discord_bot.bot, "is_ready", return_value=True),
+            patch.object(discord_bot.bot, "is_closed", return_value=False),
+            patch.object(discord_bot.bot, "fetch_user", AsyncMock()) as fetch_user,
+        ):
+            await discord_bot._destination_alert_dispatch_once()
+            self.assertIn("該当機なし（空港周辺のみ）", discord_bot.format_personal_destination_rule(rule, True))
+            nearby.return_value = [aircraft]
+            await discord_bot._destination_alert_dispatch_once()
+            self.assertIn("行き先未確認（空港周辺のみ）", discord_bot.format_personal_destination_rule(rule, True))
+            nearby.side_effect = discord_bot.requests.RequestException("unavailable")
+            await discord_bot._destination_alert_dispatch_once()
+            self.assertIn("位置データ取得失敗", discord_bot.format_personal_destination_rule(rule, True))
+            fetch_user.assert_not_awaited()
 
     async def test_equipment_dispatch_survives_unexpected_error(self):
         with (

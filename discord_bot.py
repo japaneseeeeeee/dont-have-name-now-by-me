@@ -175,6 +175,17 @@ ADSB_TIMEOUT = 8
 HTTP_HEADERS = {"User-Agent": "aircraft-alert-bot/1.0"}
 DESTINATION_CALLSIGN_CACHE_SECONDS = 90
 _destination_callsign_evidence_cache = {}
+_destination_rule_checks = {}
+DESTINATION_CHECK_LABELS = {
+    "sent": "DM送信済み",
+    "send_failed": "DM送信失敗",
+    "notified": "通知済みの便",
+    "confirming": "再確認中",
+    "route_unknown": "行き先未確認",
+    "other_destination": "目的空港に一致する便なし",
+    "no_aircraft": "該当機なし",
+    "data_failed": "位置データ取得失敗",
+}
 
 # IATA航空会社コード → ICAOコード(コールサインの先頭3文字)。
 # 「JL123」を「JAL123」に変換するために使う。足りない航空会社は追記してよい。
@@ -1425,6 +1436,21 @@ def personal_destination_rules(user_id):
     ]
 
 
+def format_personal_destination_rule(rule, enabled):
+    line = f"ID `{rule['id']}`｜{format_rule_target(rule)} → `{rule['destination']}`"
+    if not enabled:
+        return line
+    check = _destination_rule_checks.get(rule["id"])
+    if check is None:
+        return line + "｜確認待ち"
+    checked_at, status, coverage = check
+    status_text = DESTINATION_CHECK_LABELS[status]
+    if time.time() - checked_at > 600:
+        status_text = "確認遅れ・前回 " + status_text
+    coverage_text = {"area_only": "（空港周辺のみ）", "area_checked": "（空港周辺も確認）"}.get(coverage, "")
+    return line + f"｜{status_text}{coverage_text} <t:{int(checked_at)}:t>"
+
+
 class PersonalDestinationAddModal(discord.ui.Modal, title="個人早期通知を追加"):
     aircraft = discord.ui.TextInput(label="登録記号またはICAO24", placeholder="A7-BBA")
     destination = discord.ui.TextInput(label="目的空港", placeholder="NRT / RJAA", min_length=3, max_length=4)
@@ -1487,7 +1513,9 @@ class PersonalDestinationView(discord.ui.View):
         if not rules:
             await interaction.response.send_message("個人早期通知は登録されていません。", ephemeral=True)
             return
-        lines = [f"ID `{rule['id']}`｜{format_rule_target(rule)} → `{rule['destination']}`" for rule in rules]
+        settings = load_locked_json(PERSONAL_SPECIALS_PATH, {}).get(str(self.user_id)) or {}
+        enabled = personal_category_enabled(settings, "destination")
+        lines = [format_personal_destination_rule(rule, enabled) for rule in rules]
         await interaction.response.send_message("🌍 **個人早期通知**\n" + "\n".join(lines), ephemeral=True)
 
     @discord.ui.button(label="解除", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id="personal_action|destination_remove")
@@ -2282,9 +2310,10 @@ async def handle_personal_panel_bridge(message):
         elif operation == "destination_list":
             _, rules = personal_destination_rules(user_id)
             config = load_locked_json(PERSONAL_SPECIALS_PATH, {}).get(str(user_id)) or {}
-            state = personal_status_label(personal_category_enabled(config, "destination"))
+            enabled = personal_category_enabled(config, "destination")
+            state = personal_status_label(enabled)
             result = (f"🌍 **行き先を監視｜{state}**\n" + "\n".join(
-                f"ID `{rule['id']}`｜{format_rule_target(rule)} → `{rule['destination']}`" for rule in rules
+                format_personal_destination_rule(rule, enabled) for rule in rules
             )) if rules else f"🌍 行き先監視は{state}｜設定はありません。"
         elif operation == "destination_remove" and args:
             target_ids = {
@@ -2921,122 +2950,188 @@ def fetch_destination_area_aircraft(lat, lon):
     return response.json().get("ac") or []
 
 
-async def find_fleet_destination_candidates(rules_by_type):
-    """同じ機種の条件をまとめて照会し、運航会社が一致する機体を返す。"""
+async def lookup_destination_aircraft(kind, value):
+    try:
+        return await asyncio.to_thread(adsb_lookup, kind, value)
+    except AdsbUnavailableError:
+        logger.warning("行き先監視の位置データを取得できません: %s=%s", kind, value)
+        return None
+
+
+async def lookup_destination_area(destination, cache):
+    point = next((point for codes, point in DESTINATION_FALLBACK_POINTS.items() if destination in codes), None)
+    if point is None:
+        return None
+    if point not in cache:
+        if cache:
+            await asyncio.sleep(1)
+        try:
+            cache[point] = await asyncio.to_thread(fetch_destination_area_aircraft, *point)
+        except (requests.RequestException, ValueError):
+            logger.warning("行き先監視の空港周辺データを取得できません: %s", destination)
+            cache[point] = None
+    rows = cache[point]
+    return None if rows is None else [dict(row, _destination_source="adsb.fi") for row in rows]
+
+
+def destination_aircraft_hex(aircraft):
+    icao24 = str(aircraft.get("hex") or "").strip().lower()
+    age = aircraft.get("seen_pos")
+    if (not HEX6.fullmatch(icao24) or aircraft.get("alt_baro") == "ground"
+            or aircraft.get("lat") is None or aircraft.get("lon") is None
+            or (isinstance(age, (int, float)) and age > 120)):
+        return ""
+    return icao24
+
+
+def destination_airline(callsign):
+    operator = re.fullmatch(r"([A-Z]{3}|[A-Z0-9]{2})\d[A-Z0-9]{0,6}", callsign)
+    if not operator:
+        return ""
+    prefix = operator.group(1)
+    return IATA_TO_ICAO.get(prefix, prefix)
+
+
+def match_fleet_destination_aircraft(rows, aircraft_type):
+    matching = {}
+    for aircraft in rows:
+        if normalize_destination_type(aircraft.get("t")) != aircraft_type:
+            continue
+        icao24 = destination_aircraft_hex(aircraft)
+        callsign = str(aircraft.get("flight") or aircraft.get("callsign") or "").strip().upper()
+        airline = destination_airline(callsign)
+        if icao24 and airline:
+            matching.setdefault(airline, {}).setdefault(icao24, aircraft)
+    return matching
+
+
+async def find_fleet_destination_candidates(rules_by_type, area_cache, lookup_checks):
     candidates = {}
-    area_cache = {}
     for aircraft_type, airline_rules in rules_by_type.items():
         if not re.fullmatch(r"[A-Z][A-Z0-9]{1,3}", aircraft_type):
             continue
-        try:
-            aircraft_list = await asyncio.to_thread(adsb_lookup, "type", aircraft_type)
-        except AdsbUnavailableError:
-            logger.warning("行き先監視の機種検索に失敗。対応する目的空港の周辺データを確認: %s", aircraft_type)
-            aircraft_list = []
-        if not aircraft_list:
-            for codes, point in DESTINATION_FALLBACK_POINTS.items():
-                if not any(rule["destination"] in codes for rules in airline_rules.values() for rule in rules):
-                    continue
-                if point not in area_cache:
-                    if area_cache:
-                        await asyncio.sleep(1)
-                    try:
-                        area_cache[point] = await asyncio.to_thread(fetch_destination_area_aircraft, *point)
-                    except (requests.RequestException, ValueError):
-                        logger.warning("行き先監視の空港周辺データを取得できません: %s", codes[0])
-                        area_cache[point] = []
-                aircraft_list.extend(
-                    dict(aircraft, _destination_source="adsb.fi") for aircraft in area_cache[point]
-                )
-        for aircraft in aircraft_list:
-            icao24 = str(aircraft.get("hex") or "").strip().lower().lstrip("~")
-            if not HEX6.fullmatch(icao24) or aircraft.get("alt_baro") == "ground":
-                continue
-            age = aircraft.get("seen_pos")
-            if isinstance(age, (int, float)) and age > 120:
-                continue
-            if normalize_destination_type(aircraft.get("t")) != aircraft_type:
-                continue
-            callsign = str(aircraft.get("flight") or aircraft.get("callsign") or "").strip().upper()
-            operator = re.fullmatch(r"([A-Z]{3}|[A-Z0-9]{2})\d[A-Z0-9]{0,6}", callsign)
-            if not operator:
-                continue
-            prefix = operator.group(1)
-            matching = airline_rules.get(IATA_TO_ICAO.get(prefix, prefix))
-            if matching and icao24 not in candidates:
-                candidates[icao24] = (aircraft, matching)
+        wide_rows = await lookup_destination_aircraft("type", aircraft_type)
+        wide_matches = match_fleet_destination_aircraft(wide_rows or [], aircraft_type)
+        area_matches = {}
+        for airline, rules in airline_rules.items():
+            for rule in rules:
+                matches = wide_matches.get(airline, {})
+                checked = wide_rows is not None
+                coverage = None
+                if not matches:
+                    destination = rule["destination"]
+                    if destination not in area_matches:
+                        rows = await lookup_destination_area(destination, area_cache)
+                        area_matches[destination] = None if rows is None else match_fleet_destination_aircraft(rows, aircraft_type)
+                    nearby = area_matches[destination]
+                    if nearby is not None:
+                        coverage = "area_checked" if checked else "area_only"
+                        checked = True
+                        matches = nearby.get(airline, {})
+                lookup_checks[rule["id"]] = (checked, coverage)
+                for icao24, aircraft in matches.items():
+                    candidates.setdefault(icao24, (aircraft, []))[1].append(rule)
     return candidates
 
 
 async def _destination_alert_dispatch_once():
+    global _destination_rule_checks
     if not bot.is_ready() or bot.is_closed():
         return
     store = await asyncio.to_thread(load_locked_json, DESTINATION_ALERTS_PATH, empty_destination_store())
     rules = store.get("rules") or []
     if not rules:
+        _destination_rule_checks = {}
         return
     personal_settings = await asyncio.to_thread(load_locked_json, PERSONAL_SPECIALS_PATH, {})
     rules_by_icao = {}
     rules_by_type = {}
+    lookup_checks, outcomes, area_cache = {}, {}, {}
     for rule in rules:
         if not personal_rule_enabled(rule, personal_settings, "destination"):
             continue
+        outcomes[rule["id"]] = set()
         if rule.get("airline"):
             if rule.get("scope") == "personal":
                 rules_by_type.setdefault(rule["type"], {}).setdefault(rule["airline"], []).append(rule)
             continue
         rules_by_icao.setdefault(str(rule.get("icao24") or "").lower(), []).append(rule)
-    candidates = await find_fleet_destination_candidates(rules_by_type)
+    candidates = await find_fleet_destination_candidates(rules_by_type, area_cache, lookup_checks)
+    for icao24, aircraft_rules in rules_by_icao.items():
+        if not HEX6.fullmatch(icao24):
+            continue
+        if icao24 in candidates:
+            for rule in aircraft_rules:
+                coverage = "area_only" if candidates[icao24][0].get("_destination_source") == "adsb.fi" else None
+                lookup_checks[rule["id"]] = (True, coverage)
+            candidates[icao24][1].extend(aircraft_rules)
+            continue
+        rows = await lookup_destination_aircraft("hex", icao24)
+        aircraft = next((row for row in rows or [] if destination_aircraft_hex(row) == icao24), None)
+        for rule in aircraft_rules:
+            checked, coverage = rows is not None, None
+            selected = aircraft
+            if selected is None:
+                nearby = await lookup_destination_area(rule["destination"], area_cache)
+                if nearby is not None:
+                    coverage = "area_checked" if checked else "area_only"
+                    checked = True
+                    selected = next((row for row in nearby if destination_aircraft_hex(row) == icao24), None)
+            lookup_checks[rule["id"]] = (checked, coverage)
+            if selected is not None:
+                candidates.setdefault(icao24, (selected, []))[1].append(rule)
     now = time.time()
     notified = store.setdefault("notified", {})
     pending = store.setdefault("pending", {})
     changed, route_cache, seen_candidates = False, {}, set()
-    for icao24 in dict.fromkeys([*rules_by_icao, *candidates]):
-        if not HEX6.fullmatch(icao24):
-            continue
-        aircraft, fleet_rules = candidates.get(icao24, (None, []))
-        aircraft_rules = rules_by_icao.get(icao24, []) + fleet_rules
-        if aircraft is None:
-            try:
-                aircraft_list = await asyncio.to_thread(adsb_lookup, "hex", icao24)
-            except AdsbUnavailableError:
-                logger.warning("行き先監視の機体データを取得できません: %s", icao24)
-                continue
-            aircraft = next((item for item in aircraft_list if str(item.get("hex") or "").lower().lstrip("~") == icao24), None)
-        if not aircraft or aircraft.get("alt_baro") == "ground":
-            continue
+    for icao24, (aircraft, aircraft_rules) in candidates.items():
         callsign = str(aircraft.get("flight") or aircraft.get("callsign") or "").strip().upper()
         evidence = {}
         if not callsign:
             evidence = await asyncio.to_thread(fetch_destination_callsign_evidence, icao24)
             callsign = choose_destination_callsign("", evidence)
             if not callsign:
+                for rule in aircraft_rules:
+                    outcomes[rule["id"]].add("route_unknown")
                 continue
         if callsign not in route_cache:
             route_cache[callsign] = await asyncio.to_thread(fetch_route, callsign)
         route = route_cache[callsign]
-        matching_rules = [
-            rule for rule in aircraft_rules
-            if route_matches_destination(route, rule.get("destination"))
-        ]
-        if not route or not matching_rules or not destination_route_matches_position(aircraft, route):
+        if not route or not destination_route_matches_position(aircraft, route):
+            for rule in aircraft_rules:
+                outcomes[rule["id"]].add("route_unknown")
+            continue
+        matching_rules = []
+        for rule in aircraft_rules:
+            if rule.get("airline") and rule["airline"] != destination_airline(callsign):
+                outcomes[rule["id"]].add("route_unknown")
+            elif route_matches_destination(route, rule.get("destination")):
+                matching_rules.append(rule)
+            else:
+                outcomes[rule["id"]].add("other_destination")
+        if not matching_rules:
             continue
 
         if not evidence:
             evidence = await asyncio.to_thread(fetch_destination_callsign_evidence, icao24)
         if choose_destination_callsign(callsign, evidence) != callsign:
             logger.warning("目的地通知候補のコールサインが提供元間で不一致: %s", icao24)
+            for rule in matching_rules:
+                outcomes[rule["id"]].add("route_unknown")
             continue
 
         aircraft = dict(aircraft)
         aircraft["flight"] = callsign
         for rule in matching_rules:
+            outcome = outcomes[rule["id"]]
             fingerprint = event_fingerprint(rule, aircraft, route)
             if not should_notify_destination(notified, fingerprint, now):
+                outcome.add("notified")
                 pending.pop(fingerprint, None)
                 continue
             seen_candidates.add(fingerprint)
             if not observe_destination_candidate(pending, fingerprint, now):
+                outcome.add("confirming")
                 changed = True
                 continue
             try:
@@ -3047,10 +3142,13 @@ async def _destination_alert_dispatch_once():
                     channel = bot.get_channel(DESTINATION_ALERT_CHANNEL_ID) or await bot.fetch_channel(DESTINATION_ALERT_CHANNEL_ID)
                     await channel.send(embed=build_destination_alert_embed(rule, aircraft, route))
                 notified[fingerprint], changed = now, True
+                outcome.add("sent")
                 pending.pop(fingerprint, None)
             except discord.Forbidden:
+                outcome.add("send_failed")
                 logger.warning("早期目的地通知を送信できません: rule=%s", rule.get("id"))
             except (discord.HTTPException, KeyError, TypeError, ValueError) as exc:
+                outcome.add("send_failed")
                 logger.error("早期目的地通知に失敗しました: rule=%s %s", rule.get("id"), exc)
     cleaned = prune_destination_notified(notified, now)
     if cleaned != notified:
@@ -3065,6 +3163,14 @@ async def _destination_alert_dispatch_once():
         latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
         latest.update(notified=cleaned, pending=cleaned_pending)
         save_locked_json(DESTINATION_ALERTS_PATH, latest)
+    checked_at = time.time()
+    checks = {}
+    for rule_id, states in outcomes.items():
+        checked, coverage = lookup_checks.get(rule_id, (False, None))
+        default_state = "no_aircraft" if checked else "data_failed"
+        status = next((state for state in DESTINATION_CHECK_LABELS if state in states), default_state)
+        checks[rule_id] = (checked_at, status, coverage)
+    _destination_rule_checks = checks
 
 
 @tasks.loop(seconds=120)
@@ -4569,7 +4675,9 @@ async def my_destination_list(ctx):
     if not rules:
         await ctx.send("個人早期通知は登録されていません。")
         return
-    lines = [f"ID `{rule['id']}`｜{format_rule_target(rule)} → `{rule['destination']}`" for rule in rules]
+    settings = load_locked_json(PERSONAL_SPECIALS_PATH, {}).get(str(ctx.author.id)) or {}
+    enabled = personal_category_enabled(settings, "destination")
+    lines = [format_personal_destination_rule(rule, enabled) for rule in rules]
     await ctx.send(("🌍 **個人早期通知の登録一覧**\n" + "\n".join(lines))[:1990])
 
 
