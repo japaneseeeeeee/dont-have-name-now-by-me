@@ -705,36 +705,45 @@ const listFilterCommand = worker.menuModalToCommand({
 }, "list-filter");
 assert.equal(listFilterCommand.data.name, "list");
 assert.deepEqual(listFilterCommand.data.options, [{ name: "aircraft", value: "77W" }]);
-assert.equal(worker.WORKER_BUILD, "2026-12-01-narita-arrival-verification-v18");
+assert.equal(worker.WORKER_BUILD, "2026-12-02-airport-arrival-verification-v19");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
+const kansaiIataPath = "/internal/destination-arrivals/kix";
+const kansaiIcaoPath = "/internal/destination-arrivals/rjbb";
 const naritaEnv = { DISCORD_BOT_TOKEN: "test-bot-token", AERODATABOX_RAPIDAPI_KEY: "test-api-key" };
 const airportFetch = globalThis.fetch;
-let naritaRequests = 0;
+const arrivalRequests = [];
 try {
   globalThis.fetch = async (endpoint, options) => {
-    naritaRequests++;
     const url = new URL(endpoint);
-    assert.equal(url.pathname, "/flights/airports/iata/NRT");
+    arrivalRequests.push(url.pathname);
     assert.equal(url.searchParams.get("direction"), "Arrival");
     assert.equal(url.searchParams.get("withCargo"), "true");
     assert.equal(options.headers["x-rapidapi-key"], "test-api-key");
     return Response.json({ arrivals: [{ number: "KD4870" }] });
   };
   const stamp = String(Math.floor(Date.now() / 1000));
-  const sign = (time) => createHmac("sha256", naritaEnv.DISCORD_BOT_TOKEN)
-    .update(["aircraft-alert:arrivals:v1", naritaPath, time].join("\n")).digest("hex");
+  const sign = (time, path = naritaPath) => createHmac("sha256", naritaEnv.DISCORD_BOT_TOKEN)
+    .update(["aircraft-alert:arrivals:v1", path, time].join("\n")).digest("hex");
   const headers = (time, signature) => ({ "X-Arrival-Time": time, "X-Arrival-Signature": signature });
   for (const auth of [{}, headers(stamp, "0".repeat(64)), headers("1700000000", sign("1700000000"))]) {
     const denied = await worker.workerDefault.fetch(new Request(naritaUrl, { headers: auth }), naritaEnv);
     assert.equal(denied.status, 401);
   }
-  assert.equal(naritaRequests, 0);
-  const board = await worker.workerDefault.fetch(new Request(naritaUrl, { headers: headers(stamp, sign(stamp)) }), naritaEnv);
-  assert.equal(board.status, 200);
-  assert.equal(board.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await board.json(), { arrivals: [{ number: "KD4870" }] });
-  assert.equal(naritaRequests, 1);
+  const wrongAirport = await worker.workerDefault.fetch(new Request("https://example.com" + kansaiIataPath, {
+    headers: headers(stamp, sign(stamp)),
+  }), naritaEnv);
+  assert.equal(wrongAirport.status, 401);
+  assert.equal(arrivalRequests.length, 0);
+  for (const path of [naritaPath, kansaiIataPath, kansaiIcaoPath]) {
+    const board = await worker.workerDefault.fetch(new Request("https://example.com" + path, {
+      headers: headers(stamp, sign(stamp, path)),
+    }), naritaEnv);
+    assert.equal(board.status, 200);
+    assert.equal(board.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await board.json(), { arrivals: [{ number: "KD4870" }] });
+  }
+  assert.deepEqual(arrivalRequests, ["/flights/airports/iata/NRT", "/flights/airports/iata/KIX", "/flights/airports/icao/RJBB"]);
 } finally {
   globalThis.fetch = airportFetch;
 }

@@ -23,8 +23,8 @@ const UA = "aircraft-alert-worker/1.0";
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-01-narita-arrival-verification-v18";
-const NARITA_ARRIVALS_PATH = "/internal/destination-arrivals/nrt";
+const WORKER_BUILD = "2026-12-02-airport-arrival-verification-v19";
+const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
 const DEFAULT_FEEDBACK_DESTINATION_CHANNEL_ID = "1552647426253389926";
@@ -72,8 +72,9 @@ const IATA_TO_ICAO = {
 
 export default {
   async fetch(request, env, ctx) {
-    if (new URL(request.url).pathname === NARITA_ARRIVALS_PATH) {
-      return handleNaritaArrivals(request, env);
+    const path = new URL(request.url).pathname;
+    if (path.startsWith(DESTINATION_ARRIVALS_PREFIX)) {
+      return handleDestinationArrivals(request, env, path);
     }
     if (request.method !== "POST") {
       return new Response(`aircraft-alert worker is running. build=${WORKER_BUILD}`, { status: 200 });
@@ -2154,9 +2155,11 @@ async function fetchAirportFids(endpoint, query, env) {
   });
 }
 
-async function handleNaritaArrivals(request, env) {
+async function handleDestinationArrivals(request, env, path) {
   const noStore = { "Cache-Control": "no-store" };
   if (request.method !== "GET") return new Response(null, { status: 405, headers: noStore });
+  const airport = path.slice(DESTINATION_ARRIVALS_PREFIX.length);
+  if (!/^[a-z]{3,4}$/.test(airport)) return new Response(null, { status: 404, headers: noStore });
   const stamp = request.headers.get("X-Arrival-Time") || "";
   const signature = request.headers.get("X-Arrival-Signature") || "";
   if (!env.DISCORD_BOT_TOKEN || !/^\d{10}$/.test(stamp) || !/^[0-9a-f]{64}$/.test(signature)
@@ -2167,7 +2170,7 @@ async function handleNaritaArrivals(request, env) {
   const key = await crypto.subtle.importKey(
     "raw", encoder.encode(env.DISCORD_BOT_TOKEN), { name: "HMAC", hash: "SHA-256" }, false, ["verify"],
   );
-  const message = encoder.encode(`aircraft-alert:arrivals:v1\n${NARITA_ARRIVALS_PATH}\n${stamp}`);
+  const message = encoder.encode(`aircraft-alert:arrivals:v1\n${path}\n${stamp}`);
   const signatureBytes = Uint8Array.from(signature.match(/../g), (byte) => parseInt(byte, 16));
   if (!(await crypto.subtle.verify("HMAC", key, signatureBytes, message))) {
     return new Response(null, { status: 401, headers: noStore });
@@ -2177,17 +2180,20 @@ async function handleNaritaArrivals(request, env) {
   query.set("offsetMinutes", "-60");
   query.set("durationMinutes", "720");
   try {
-    const response = await fetchAirportFids("https://aerodatabox.p.rapidapi.com/flights/airports/iata/NRT", query, env);
+    const codeType = airport.length === 3 ? "iata" : "icao";
+    const endpoint = `https://aerodatabox.p.rapidapi.com/flights/airports/${codeType}/${airport.toUpperCase()}`;
+    const response = await fetchAirportFids(endpoint, query, env);
     if (response.status === 204) return Response.json({ arrivals: [] }, { headers: noStore });
+    if (response.status === 404) return new Response(null, { status: 404, headers: noStore });
     if (!response.ok) {
-      console.warn("Narita arrivals HTTP error:", response.status);
+      console.warn("Destination arrivals HTTP error:", airport, response.status);
       return new Response(null, { status: response.status === 429 ? 429 : 502, headers: noStore });
     }
     const data = await response.json();
     if (!Array.isArray(data.arrivals)) return new Response(null, { status: 502, headers: noStore });
     return Response.json({ arrivals: data.arrivals }, { headers: noStore });
   } catch (error) {
-    console.warn("Narita arrivals request failed:", error?.name);
+    console.warn("Destination arrivals request failed:", airport, error?.name);
     return new Response(null, { status: 502, headers: noStore });
   }
 }

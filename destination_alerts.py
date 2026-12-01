@@ -10,11 +10,7 @@ CONFIRMATIONS_REQUIRED = 2
 CONFIRMATION_MAX_GAP_SECONDS = 5 * 60
 PENDING_RETENTION_SECONDS = 15 * 60
 AIRPORT_RE = re.compile(r"^[A-Z0-9]{3,4}$")
-NARITA_DESTINATION = {
-    "iata_code": "NRT", "icao_code": "RJAA", "name": "Narita",
-    "latitude": 35.7720, "longitude": 140.3929,
-}
-NARITA_ARRIVALS_PATH = "/internal/destination-arrivals/nrt"
+DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/"
 
 def empty_store():
     return {"next_id": 1, "rules": [], "notified": {}, "pending": {}}
@@ -72,24 +68,30 @@ def _flight_identity(value, iata_to_icao):
     return iata_to_icao.get(airline, airline) + str(int(number)) + (suffix or "")
 
 
-def _arrival_time(movement):
+def _arrival_time(movement, country):
     for key in ("revisedTime", "predictedTime", "scheduledTime"):
         value = movement.get(key) or {}
         if not isinstance(value, dict):
             continue
-        for zone, fallback in (("utc", timezone.utc), ("local", timezone(timedelta(hours=9)))):
+        for zone in ("utc", "local"):
             try:
                 stamp = datetime.fromisoformat(str(value.get(zone) or "").replace("Z", "+00:00"))
-                return (stamp if stamp.tzinfo else stamp.replace(tzinfo=fallback)).timestamp()
             except ValueError:
                 continue
+            if stamp.tzinfo:
+                return stamp.timestamp()
+            if zone == "utc":
+                return stamp.replace(tzinfo=timezone.utc).timestamp()
+            if country == "JP":
+                return stamp.replace(tzinfo=timezone(timedelta(hours=9))).timestamp()
     return None
 
 
-def match_narita_arrival(arrivals, aircraft, callsign, iata_to_icao, *, now, eta_minutes):
+def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airport, now, eta_minutes):
     """当日の到着予定と飛行中の便を照合し、曖昧な便・機材の矛盾は除外する。"""
     live_flight = _flight_identity(callsign, iata_to_icao)
     live_reg, live_hex = _compact(aircraft.get("r")), _compact(aircraft.get("hex"))
+    destination_codes = airport_codes(airport)
     matches = {}
     for row in arrivals:
         if not isinstance(row, dict):
@@ -106,7 +108,7 @@ def match_narita_arrival(arrivals, aircraft, callsign, iata_to_icao, *, now, eta
         if not isinstance(arrival_airport, dict):
             continue
         arrival_codes = {_compact(arrival_airport.get(key)) for key in ("iata", "icao")}
-        if arrival_codes - {""} and not arrival_codes.intersection({"NRT", "RJAA"}):
+        if arrival_codes - {""} and not arrival_codes.intersection(destination_codes):
             continue
         reg, icao24 = _compact(details.get("reg")), _compact(details.get("icao24") or details.get("modeS"))
         if (reg and live_reg and reg != live_reg) or (icao24 and live_hex and icao24 != live_hex):
@@ -120,7 +122,7 @@ def match_narita_arrival(arrivals, aircraft, callsign, iata_to_icao, *, now, eta
         if not same_flight:
             if not same_aircraft or status not in {"DEPARTED", "ENROUTE", "APPROACHING"}:
                 continue
-        eta = _arrival_time(arrival)
+        eta = _arrival_time(arrival, airport.get("country"))
         if eta is None or not now - 30 * 60 <= eta <= now + 6 * 3600:
             continue
         if abs(eta - (now + eta_minutes * 60)) > 2 * 3600:
@@ -129,12 +131,12 @@ def match_narita_arrival(arrivals, aircraft, callsign, iata_to_icao, *, now, eta
         if not isinstance(origin, dict):
             continue
         origin_iata, origin_icao = _compact(origin.get("iata")), _compact(origin.get("icao"))
-        if not (origin_iata or origin_icao) or origin_iata == "NRT" or origin_icao == "RJAA":
+        if not (origin_iata or origin_icao) or {origin_iata, origin_icao}.intersection(destination_codes):
             continue
         flight = _compact(row.get("number")) or _compact(callsign)
         item = {
             "origin": {"name": origin.get("name"), "iata_code": origin_iata, "icao_code": origin_icao},
-            "destination": NARITA_DESTINATION,
+            "destination": airport,
             "flight_iata": flight,
             "arrivals_source": True,
             "scheduled_arrival": eta,

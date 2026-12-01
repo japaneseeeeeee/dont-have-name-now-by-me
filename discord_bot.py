@@ -32,6 +32,7 @@ import csv
 import fcntl
 import gzip
 import hmac
+import io
 import json
 import logging
 import math
@@ -50,7 +51,7 @@ from route_corrections import correct_route
 from lifecycle_review import registrations_in_tar1090, update_retirement_observations
 from equipment_alerts import add_rule, aircraft_matches, empty_store, normalize_equipment
 from destination_alerts import (MAX_RULES as DESTINATION_ALERT_LIMIT, add_rule as add_destination_rule, empty_store as empty_destination_store, event_fingerprint, format_rule_target, observe_candidate as observe_destination_candidate, prune_notified as prune_destination_notified, prune_pending as prune_destination_pending, route_matches_destination, should_notify as should_notify_destination)
-from destination_alerts import NARITA_ARRIVALS_PATH, NARITA_DESTINATION, match_narita_arrival
+from destination_alerts import DESTINATION_ARRIVALS_PREFIX, airport_codes, match_scheduled_arrival
 from route_validation import route_matches_position
 from watchlist_sync import (
     backup_count,
@@ -178,7 +179,9 @@ HTTP_HEADERS = {"User-Agent": "aircraft-alert-bot/1.0"}
 DESTINATION_CALLSIGN_CACHE_SECONDS = 90
 _destination_callsign_evidence_cache = {}
 _destination_rule_checks = {}
-_narita_arrivals_cache = (0, [])
+_destination_arrivals_cache = {}
+_destination_airport_cache = (0, {})
+DESTINATION_AIRPORT_DATA_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 DESTINATION_CHECK_LABELS = {
     "sent": "DM送信済み",
     "send_failed": "DM送信失敗",
@@ -2969,9 +2972,10 @@ async def lookup_destination_aircraft(kind, value):
 
 
 async def lookup_destination_area(destination, cache):
-    point = next((point for codes, point in DESTINATION_FALLBACK_POINTS.items() if destination in codes), None)
-    if point is None:
+    airport = await asyncio.to_thread(resolve_destination_airport, destination)
+    if airport is None:
         return None
+    point = (airport["latitude"], airport["longitude"])
     if point not in cache:
         if cache:
             await asyncio.sleep(1)
@@ -3044,12 +3048,69 @@ async def find_fleet_destination_candidates(rules_by_type, area_cache, lookup_ch
     return candidates
 
 
-def fetch_narita_arrivals():
+def load_destination_airports():
+    """公開空港データをIATA・ICAOの両方で引けるようにする。"""
+    response = requests.get(DESTINATION_AIRPORT_DATA_URL, timeout=15, headers=HTTP_HEADERS)
+    response.raise_for_status()
+    index, ambiguous = {}, set()
+    for row in csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))):
+        if row.get("type") not in {"large_airport", "medium_airport", "small_airport", "seaplane_base"}:
+            continue
+        iata = (row.get("iata_code") or "").strip().upper()
+        icao = (row.get("icao_code", row.get("ident")) or "").strip().upper()
+        iata = iata if re.fullmatch(r"[A-Z]{3}", iata) else ""
+        icao = icao if re.fullmatch(r"[A-Z]{4}", icao) else ""
+        if not (iata or icao):
+            continue
+        try:
+            lat, lon = float(row["latitude_deg"]), float(row["longitude_deg"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        airport = {
+            "iata_code": iata, "icao_code": icao, "name": row.get("name"),
+            "latitude": lat, "longitude": lon, "country": row.get("iso_country"),
+        }
+        for code in airport_codes(airport):
+            if code in index:
+                ambiguous.add(code)
+            else:
+                index[code] = airport
+    if not index:
+        raise ValueError("empty airport index")
+    return {code: airport for code, airport in index.items() if code not in ambiguous}
+
+
+def resolve_destination_airport(code):
+    global _destination_airport_cache
+    for (iata, icao), (lat, lon) in DESTINATION_FALLBACK_POINTS.items():
+        if code in (iata, icao):
+            return {
+                "iata_code": iata, "icao_code": icao, "name": AIRPORT_SHORT_NAMES.get(iata),
+                "latitude": lat, "longitude": lon, "country": "JP",
+            }
+    if not re.fullmatch(r"[A-Z]{3,4}", code or ""):
+        return None
+    now = time.monotonic()
+    expires_at, index = _destination_airport_cache
+    if now >= expires_at:
+        try:
+            index = load_destination_airports()
+            _destination_airport_cache = (now + 86400, index)
+        except (requests.RequestException, ValueError, csv.Error) as exc:
+            logger.warning("空港コードのデータを更新できません: %s", type(exc).__name__)
+            _destination_airport_cache = (now + 1800, index)
+    return index.get(code)
+
+
+def fetch_destination_arrivals(airport_code):
     stamp = str(int(time.time()))
-    signed = f"aircraft-alert:arrivals:v1\n{NARITA_ARRIVALS_PATH}\n{stamp}".encode()
+    path = DESTINATION_ARRIVALS_PREFIX + airport_code.lower()
+    signed = f"aircraft-alert:arrivals:v1\n{path}\n{stamp}".encode()
     signature = hmac.digest(TOKEN.encode(), signed, "sha256").hex()
     response = requests.get(
-        "https://aircraft-alert.rwy-jp.workers.dev" + NARITA_ARRIVALS_PATH,
+        "https://aircraft-alert.rwy-jp.workers.dev" + path,
         headers={"X-Arrival-Time": stamp, "X-Arrival-Signature": signature},
         timeout=12, allow_redirects=False,
     )
@@ -3060,53 +3121,65 @@ def fetch_narita_arrivals():
     return payload["arrivals"]
 
 
-async def get_narita_arrivals(now):
-    global _narita_arrivals_cache
-    expires_at, rows = _narita_arrivals_cache
+async def get_destination_arrivals(airport, now):
+    code = airport.get("icao_code") or airport["iata_code"]
+    for stale_code, (expiry, _) in list(_destination_arrivals_cache.items()):
+        if expiry <= now:
+            del _destination_arrivals_cache[stale_code]
+    expires_at, rows = _destination_arrivals_cache.get(code, (0, []))
     if now < expires_at:
         return rows
     if not TOKEN:
         return []
     today_jst = datetime.fromtimestamp(now, timezone(timedelta(hours=9))).date().isoformat()
-    # 発着予定コマンドとAPI枠を共有するため、自動照合は最大4回/日。
+    # 全空港で最大4回/日。発着予定コマンド用のAPI枠を残す。
     # 照会前に回数を保存し、再起動や通信エラーでも上限を守る。
     latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
-    budget = latest.get("narita_arrival_budget") or {}
+    budget = latest.get("destination_arrival_budget") or latest.get("narita_arrival_budget") or {}
     count = budget.get("count", 0) if budget.get("date") == today_jst else 0
     if count >= 4:
         return []
-    latest["narita_arrival_budget"] = {"date": today_jst, "count": count + 1}
+    latest.pop("narita_arrival_budget", None)
+    latest["destination_arrival_budget"] = {"date": today_jst, "count": count + 1}
     save_locked_json(DESTINATION_ALERTS_PATH, latest)
     try:
-        rows = await asyncio.to_thread(fetch_narita_arrivals)
+        rows = await asyncio.to_thread(fetch_destination_arrivals, airport.get("iata_code") or code)
     except (requests.RequestException, ValueError) as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
-        logger.warning("成田の当日到着予定を取得できません: %s %s", type(exc).__name__, status)
-        _narita_arrivals_cache = (now + 30 * 60, [])
+        logger.warning("当日到着予定を取得できません: %s %s %s", code, type(exc).__name__, status)
+        _destination_arrivals_cache[code] = (now + 30 * 60, [])
         return []
-    _narita_arrivals_cache = (now + 60 * 60, rows)
+    _destination_arrivals_cache[code] = (now + 60 * 60, rows)
     return rows
 
 
-async def verify_narita_arrival(aircraft, callsign, rules, normal_route, now):
-    if not any(rule.get("destination") in {"NRT", "RJAA"} for rule in rules):
+async def verify_destination_arrival(aircraft, callsign, rules, normal_route, now):
+    destinations = {rule.get("destination") for rule in rules if rule.get("destination")}
+    if any(route_matches_destination(normal_route, code) for code in destinations):
         return None
-    if normal_route and route_matches_destination(normal_route, "NRT"):
+    if not isinstance(aircraft.get("track"), (int, float)):
         return None
-    target = {"destination": NARITA_DESTINATION}
-    distance = _destination_distance_km(aircraft, target)
-    if distance is None or not 5 <= distance <= 900 or not isinstance(aircraft.get("track"), (int, float)):
-        return None
-    eta = _destination_eta_minutes(aircraft, target)
-    if eta is None:
-        return None
-    scheduled = match_narita_arrival(
-        await get_narita_arrivals(now), aircraft, callsign, IATA_TO_ICAO,
-        now=now, eta_minutes=eta,
-    )
-    if normal_route and scheduled and not scheduled["matched_flight_and_aircraft"]:
-        return None
-    return scheduled
+    candidates = {}
+    for code in sorted(destinations):
+        airport = await asyncio.to_thread(resolve_destination_airport, code)
+        if airport is None:
+            continue
+        target = {"destination": airport}
+        distance = _destination_distance_km(aircraft, target)
+        if distance is None or not 5 <= distance <= 900:
+            continue
+        eta = _destination_eta_minutes(aircraft, target)
+        if eta is not None:
+            candidates[airport.get("icao_code") or airport["iata_code"]] = (distance, eta, airport)
+    matches = []
+    for _, eta, airport in sorted(candidates.values(), key=lambda candidate: candidate[0]):
+        scheduled = match_scheduled_arrival(
+            await get_destination_arrivals(airport, now), aircraft, callsign, IATA_TO_ICAO,
+            airport=airport, now=now, eta_minutes=eta,
+        )
+        if scheduled and (not normal_route or scheduled["matched_flight_and_aircraft"]):
+            matches.append(scheduled)
+    return matches[0] if len(matches) == 1 else None
 
 
 async def _destination_alert_dispatch_once():
@@ -3173,7 +3246,7 @@ async def _destination_alert_dispatch_once():
             route_cache[callsign] = await asyncio.to_thread(fetch_route, callsign)
         route = route_cache[callsign]
         normal_route = route if route and destination_route_matches_position(aircraft, route) else None
-        route = await verify_narita_arrival(aircraft, callsign, aircraft_rules, normal_route, now) or normal_route
+        route = await verify_destination_arrival(aircraft, callsign, aircraft_rules, normal_route, now) or normal_route
         if not route:
             for rule in aircraft_rules:
                 outcomes[rule["id"]].add("route_unknown")

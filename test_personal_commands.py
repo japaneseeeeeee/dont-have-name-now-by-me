@@ -489,18 +489,19 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("位置データ取得失敗", discord_bot.format_personal_destination_rule(rule, True))
             fetch_user.assert_not_awaited()
 
-    async def test_narita_arrival_board_confirms_a_live_unscheduled_cargo_flight(self):
+    async def test_kansai_arrival_board_confirms_a_live_unscheduled_cargo_flight(self):
         store = discord_bot.empty_destination_store()
         now = datetime(2026, 12, 1, 14, 42, tzinfo=timezone.utc).timestamp()
+        airport = discord_bot.resolve_destination_airport("RJBB")
         plane = {
             "hex": "abc123", "r": "N123KD", "flight": "WGN4870", "t": "MD11",
-            "lat": 35.0, "lon": 138.0, "track": 65, "gs": 350, "alt_baro": 15000,
+            "lat": 34.1, "lon": 132.9, "track": 80, "gs": 350, "alt_baro": 15000,
         }
         arrival = {
             "number": "KD 4870", "status": "EnRoute",
             "aircraft": {"reg": "N-123KD"},
             "departure": {"airport": {"iata": "ICN", "icao": "RKSI"}},
-            "arrival": {"airport": {"iata": "NRT"}, "revisedTime": {"local": "2026-12-02T00:07:00"}},
+            "arrival": {"airport": {"iata": "KIX"}, "revisedTime": {"local": "2026-12-02T00:07:00"}},
         }
 
         def load(path, default):
@@ -513,50 +514,71 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             patch.object(discord_bot, "adsb_lookup", return_value=[plane]),
             patch.object(discord_bot, "fetch_route", return_value=None),
             patch.object(discord_bot, "fetch_destination_callsign_evidence", return_value={}),
-            patch.object(discord_bot, "get_narita_arrivals", AsyncMock(return_value=[arrival])) as board,
+            patch.object(discord_bot, "get_destination_arrivals", AsyncMock(return_value=[arrival])) as board,
             patch.object(discord_bot.time, "time", return_value=now),
             patch.object(discord_bot.bot, "is_ready", return_value=True),
             patch.object(discord_bot.bot, "is_closed", return_value=False),
             patch.object(discord_bot.bot, "fetch_user", AsyncMock(return_value=recipient)),
         ):
-            discord_bot.create_personal_fleet_destination_rule(123, "KD", "MD-11", "NRT")
+            discord_bot.create_personal_fleet_destination_rule(123, "KD", "MD-11", "RJBB")
             await discord_bot._destination_alert_dispatch_once()
             recipient.send.assert_not_awaited()
             await discord_bot._destination_alert_dispatch_once()
             recipient.send.assert_awaited_once()
             self.assertIn("到着予定（AeroDataBox）", [field.name for field in recipient.send.await_args.kwargs["embed"].fields])
-            board.assert_awaited_with(now)
+            board.assert_awaited_with(airport, now)
 
         for bad in (
             {**arrival, "status": "Cancelled"},
             {**arrival, "status": "Diverted"},
             {**arrival, "aircraft": {"reg": "N999KD"}},
             {**arrival, "callSign": "WGN999"},
+            {**arrival, "arrival": {**arrival["arrival"], "airport": {"icao": "RJTT"}}},
             {**arrival, "arrival": {"scheduledTime": {"local": "2026-12-01T00:07:00"}}},
         ):
-            self.assertIsNone(discord_bot.match_narita_arrival(
-                [bad], plane, plane["flight"], discord_bot.IATA_TO_ICAO, now=now, eta_minutes=25,
+            self.assertIsNone(discord_bot.match_scheduled_arrival(
+                [bad], plane, plane["flight"], discord_bot.IATA_TO_ICAO, airport=airport, now=now, eta_minutes=25,
             ))
         ambiguous = {**arrival, "departure": {"airport": {"iata": "ANC"}}}
-        self.assertIsNone(discord_bot.match_narita_arrival(
-            [arrival, ambiguous], plane, plane["flight"], discord_bot.IATA_TO_ICAO, now=now, eta_minutes=25,
+        self.assertIsNone(discord_bot.match_scheduled_arrival(
+            [arrival, ambiguous], plane, plane["flight"], discord_bot.IATA_TO_ICAO, airport=airport, now=now, eta_minutes=25,
         ))
 
-    async def test_narita_board_requests_are_cached_and_capped(self):
+    async def test_arrival_board_shares_daily_budget_and_caches_by_airport(self):
         now = datetime(2026, 12, 1, 1, tzinfo=timezone.utc).timestamp()
-        store = {"narita_arrival_budget": {"date": "2026-12-01", "count": 3}}
+        store = {"narita_arrival_budget": {"date": "2026-12-01", "count": 2}}
+        nrt = discord_bot.resolve_destination_airport("NRT")
+        kix = discord_bot.resolve_destination_airport("KIX")
+        rjbb = discord_bot.resolve_destination_airport("RJBB")
+        self.assertEqual(kix, rjbb)
         with (
             patch.object(discord_bot, "TOKEN", "test-token"),
-            patch.object(discord_bot, "_narita_arrivals_cache", (0, [])),
+            patch.object(discord_bot, "_destination_arrivals_cache", {}),
             patch.object(discord_bot, "load_locked_json", return_value=store),
             patch.object(discord_bot, "save_locked_json"),
-            patch.object(discord_bot, "fetch_narita_arrivals", return_value=[{"number": "KD4870"}]) as fetch,
+            patch.object(discord_bot, "fetch_destination_arrivals", side_effect=lambda code: [{"airport": code}]) as fetch,
         ):
-            self.assertEqual(await discord_bot.get_narita_arrivals(now), [{"number": "KD4870"}])
-            self.assertEqual(await discord_bot.get_narita_arrivals(now + 30), [{"number": "KD4870"}])
-            self.assertEqual(await discord_bot.get_narita_arrivals(now + 3601), [])
+            self.assertEqual(await discord_bot.get_destination_arrivals(nrt, now), [{"airport": "NRT"}])
+            self.assertEqual(await discord_bot.get_destination_arrivals(kix, now), [{"airport": "KIX"}])
+            self.assertEqual(await discord_bot.get_destination_arrivals(rjbb, now + 30), [{"airport": "KIX"}])
+            self.assertEqual(await discord_bot.get_destination_arrivals(nrt, now + 3601), [])
+            self.assertEqual([call.args for call in fetch.call_args_list], [("NRT",), ("KIX",)])
+            self.assertNotIn("narita_arrival_budget", store)
+            self.assertEqual(store["destination_arrival_budget"]["count"], 4)
+
+    def test_airport_directory_resolves_an_airport_outside_the_local_set(self):
+        csv_data = (
+            "type,iata_code,icao_code,name,latitude_deg,longitude_deg,iso_country\n"
+            "large_airport,ICN,RKSI,Incheon,37.469,126.451,KR\n"
+        ).encode()
+        with (
+            patch.object(discord_bot, "_destination_airport_cache", (0, {})),
+            patch.object(discord_bot.requests, "get", return_value=Mock(content=csv_data)) as fetch,
+        ):
+            airport = discord_bot.resolve_destination_airport("ICN")
+            self.assertEqual(airport["country"], "KR")
+            self.assertEqual(airport, discord_bot.resolve_destination_airport("RKSI"))
             fetch.assert_called_once()
-            self.assertEqual(store["narita_arrival_budget"]["count"], 4)
 
     async def test_equipment_dispatch_survives_unexpected_error(self):
         with (
