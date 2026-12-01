@@ -31,6 +31,7 @@ import asyncio
 import csv
 import fcntl
 import gzip
+import hmac
 import json
 import logging
 import math
@@ -49,6 +50,7 @@ from route_corrections import correct_route
 from lifecycle_review import registrations_in_tar1090, update_retirement_observations
 from equipment_alerts import add_rule, aircraft_matches, empty_store, normalize_equipment
 from destination_alerts import (MAX_RULES as DESTINATION_ALERT_LIMIT, add_rule as add_destination_rule, empty_store as empty_destination_store, event_fingerprint, format_rule_target, observe_candidate as observe_destination_candidate, prune_notified as prune_destination_notified, prune_pending as prune_destination_pending, route_matches_destination, should_notify as should_notify_destination)
+from destination_alerts import NARITA_ARRIVALS_PATH, NARITA_DESTINATION, match_narita_arrival
 from route_validation import route_matches_position
 from watchlist_sync import (
     backup_count,
@@ -176,6 +178,7 @@ HTTP_HEADERS = {"User-Agent": "aircraft-alert-bot/1.0"}
 DESTINATION_CALLSIGN_CACHE_SECONDS = 90
 _destination_callsign_evidence_cache = {}
 _destination_rule_checks = {}
+_narita_arrivals_cache = (0, [])
 DESTINATION_CHECK_LABELS = {
     "sent": "DM送信済み",
     "send_failed": "DM送信失敗",
@@ -2905,6 +2908,13 @@ def build_destination_alert_embed(rule, aircraft, route):
     distance = _destination_distance_km(aircraft, route)
     embed.add_field(name=f"{rule['destination']}まで", value=f"約{distance:,.0f} km" if distance is not None else "取得不可", inline=True)
     embed.add_field(name="概算到着", value=_format_eta(_destination_eta_minutes(aircraft, route)), inline=True)
+    scheduled_arrival = route.get("scheduled_arrival")
+    if route.get("arrivals_source") and scheduled_arrival is not None:
+        embed.add_field(
+            name="到着予定（AeroDataBox）",
+            value=f"<t:{int(scheduled_arrival)}:f>",
+            inline=False,
+        )
     footer = "現在位置との整合・複数回確認済み｜概算到着は直線距離÷現在速度の目安"
     if aircraft.get("_destination_source") == "adsb.fi":
         embed.add_field(name="位置データ", value="[adsb.fi](https://adsb.fi/)", inline=False)
@@ -3034,6 +3044,71 @@ async def find_fleet_destination_candidates(rules_by_type, area_cache, lookup_ch
     return candidates
 
 
+def fetch_narita_arrivals():
+    stamp = str(int(time.time()))
+    signed = f"aircraft-alert:arrivals:v1\n{NARITA_ARRIVALS_PATH}\n{stamp}".encode()
+    signature = hmac.digest(TOKEN.encode(), signed, "sha256").hex()
+    response = requests.get(
+        "https://aircraft-alert.rwy-jp.workers.dev" + NARITA_ARRIVALS_PATH,
+        headers={"X-Arrival-Time": stamp, "X-Arrival-Signature": signature},
+        timeout=12, allow_redirects=False,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("arrivals"), list):
+        raise ValueError("invalid arrival schedule")
+    return payload["arrivals"]
+
+
+async def get_narita_arrivals(now):
+    global _narita_arrivals_cache
+    expires_at, rows = _narita_arrivals_cache
+    if now < expires_at:
+        return rows
+    if not TOKEN:
+        return []
+    today_jst = datetime.fromtimestamp(now, timezone(timedelta(hours=9))).date().isoformat()
+    # 発着予定コマンドとAPI枠を共有するため、自動照合は最大4回/日。
+    # 照会前に回数を保存し、再起動や通信エラーでも上限を守る。
+    latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
+    budget = latest.get("narita_arrival_budget") or {}
+    count = budget.get("count", 0) if budget.get("date") == today_jst else 0
+    if count >= 4:
+        return []
+    latest["narita_arrival_budget"] = {"date": today_jst, "count": count + 1}
+    save_locked_json(DESTINATION_ALERTS_PATH, latest)
+    try:
+        rows = await asyncio.to_thread(fetch_narita_arrivals)
+    except (requests.RequestException, ValueError) as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning("成田の当日到着予定を取得できません: %s %s", type(exc).__name__, status)
+        _narita_arrivals_cache = (now + 30 * 60, [])
+        return []
+    _narita_arrivals_cache = (now + 60 * 60, rows)
+    return rows
+
+
+async def verify_narita_arrival(aircraft, callsign, rules, normal_route, now):
+    if not any(rule.get("destination") in {"NRT", "RJAA"} for rule in rules):
+        return None
+    if normal_route and route_matches_destination(normal_route, "NRT"):
+        return None
+    target = {"destination": NARITA_DESTINATION}
+    distance = _destination_distance_km(aircraft, target)
+    if distance is None or not 5 <= distance <= 900 or not isinstance(aircraft.get("track"), (int, float)):
+        return None
+    eta = _destination_eta_minutes(aircraft, target)
+    if eta is None:
+        return None
+    scheduled = match_narita_arrival(
+        await get_narita_arrivals(now), aircraft, callsign, IATA_TO_ICAO,
+        now=now, eta_minutes=eta,
+    )
+    if normal_route and scheduled and not scheduled["matched_flight_and_aircraft"]:
+        return None
+    return scheduled
+
+
 async def _destination_alert_dispatch_once():
     global _destination_rule_checks
     if not bot.is_ready() or bot.is_closed():
@@ -3097,7 +3172,9 @@ async def _destination_alert_dispatch_once():
         if callsign not in route_cache:
             route_cache[callsign] = await asyncio.to_thread(fetch_route, callsign)
         route = route_cache[callsign]
-        if not route or not destination_route_matches_position(aircraft, route):
+        normal_route = route if route and destination_route_matches_position(aircraft, route) else None
+        route = await verify_narita_arrival(aircraft, callsign, aircraft_rules, normal_route, now) or normal_route
+        if not route:
             for rule in aircraft_rules:
                 outcomes[rule["id"]].add("route_unknown")
             continue

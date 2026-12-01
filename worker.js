@@ -23,7 +23,8 @@ const UA = "aircraft-alert-worker/1.0";
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-11-16-category-menu-ui-v17";
+const WORKER_BUILD = "2026-12-01-narita-arrival-verification-v18";
+const NARITA_ARRIVALS_PATH = "/internal/destination-arrivals/nrt";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
 const DEFAULT_FEEDBACK_DESTINATION_CHANNEL_ID = "1552647426253389926";
@@ -71,6 +72,9 @@ const IATA_TO_ICAO = {
 
 export default {
   async fetch(request, env, ctx) {
+    if (new URL(request.url).pathname === NARITA_ARRIVALS_PATH) {
+      return handleNaritaArrivals(request, env);
+    }
     if (request.method !== "POST") {
       return new Response(`aircraft-alert worker is running. build=${WORKER_BUILD}`, { status: 200 });
     }
@@ -2127,6 +2131,67 @@ async function cmdFlight(o, env, interaction) {
   );
 }
 
+function airportFidsQuery(direction) {
+  return new URLSearchParams({
+    direction,
+    withLeg: "true",
+    withCancelled: "true",
+    withCodeshared: "false",
+    withCargo: "true",
+    withPrivate: "false",
+    withLocation: "false",
+  });
+}
+
+async function fetchAirportFids(endpoint, query, env) {
+  return fetch(`${endpoint}?${query}`, {
+    headers: {
+      "x-rapidapi-key": env.AERODATABOX_RAPIDAPI_KEY,
+      "x-rapidapi-host": "aerodatabox.p.rapidapi.com",
+      "user-agent": UA,
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+}
+
+async function handleNaritaArrivals(request, env) {
+  const noStore = { "Cache-Control": "no-store" };
+  if (request.method !== "GET") return new Response(null, { status: 405, headers: noStore });
+  const stamp = request.headers.get("X-Arrival-Time") || "";
+  const signature = request.headers.get("X-Arrival-Signature") || "";
+  if (!env.DISCORD_BOT_TOKEN || !/^\d{10}$/.test(stamp) || !/^[0-9a-f]{64}$/.test(signature)
+      || Math.abs(Date.now() / 1000 - Number(stamp)) > 60) {
+    return new Response(null, { status: 401, headers: noStore });
+  }
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", encoder.encode(env.DISCORD_BOT_TOKEN), { name: "HMAC", hash: "SHA-256" }, false, ["verify"],
+  );
+  const message = encoder.encode(`aircraft-alert:arrivals:v1\n${NARITA_ARRIVALS_PATH}\n${stamp}`);
+  const signatureBytes = Uint8Array.from(signature.match(/../g), (byte) => parseInt(byte, 16));
+  if (!(await crypto.subtle.verify("HMAC", key, signatureBytes, message))) {
+    return new Response(null, { status: 401, headers: noStore });
+  }
+  if (!env.AERODATABOX_RAPIDAPI_KEY) return new Response(null, { status: 503, headers: noStore });
+  const query = airportFidsQuery("Arrival");
+  query.set("offsetMinutes", "-60");
+  query.set("durationMinutes", "720");
+  try {
+    const response = await fetchAirportFids("https://aerodatabox.p.rapidapi.com/flights/airports/iata/NRT", query, env);
+    if (response.status === 204) return Response.json({ arrivals: [] }, { headers: noStore });
+    if (!response.ok) {
+      console.warn("Narita arrivals HTTP error:", response.status);
+      return new Response(null, { status: response.status === 429 ? 429 : 502, headers: noStore });
+    }
+    const data = await response.json();
+    if (!Array.isArray(data.arrivals)) return new Response(null, { status: 502, headers: noStore });
+    return Response.json({ arrivals: data.arrivals }, { headers: noStore });
+  } catch (error) {
+    console.warn("Narita arrivals request failed:", error?.name);
+    return new Response(null, { status: 502, headers: noStore });
+  }
+}
+
 async function cmdAirport(o, env) {
   const code = String(o.airport || "").trim().toUpperCase();
   const direction = String(o.type || "both").toLowerCase();
@@ -2155,15 +2220,7 @@ async function cmdAirport(o, env) {
   }
 
   const codeType = code.length === 3 ? "iata" : "icao";
-  const query = new URLSearchParams({
-    direction: direction === "arrival" ? "Arrival" : direction === "departure" ? "Departure" : "Both",
-    withLeg: "true",
-    withCancelled: "true",
-    withCodeshared: "false",
-    withCargo: "true",
-    withPrivate: "false",
-    withLocation: "false",
-  });
+  const query = airportFidsQuery(direction === "arrival" ? "Arrival" : direction === "departure" ? "Departure" : "Both");
   let endpoint = `https://aerodatabox.p.rapidapi.com/flights/airports/${codeType}/${code}`;
   if (date) {
     const fromLocal = `${date}T${startTime}`;
@@ -2179,14 +2236,7 @@ async function cmdAirport(o, env) {
   }
   let response;
   try {
-    response = await fetch(`${endpoint}?${query}`, {
-      headers: {
-        "x-rapidapi-key": env.AERODATABOX_RAPIDAPI_KEY,
-        "x-rapidapi-host": "aerodatabox.p.rapidapi.com",
-        "user-agent": UA,
-      },
-      signal: AbortSignal.timeout(8000),
-    });
+    response = await fetchAirportFids(endpoint, query, env);
   } catch (err) {
     console.error("airport schedule failed:", err?.name, err?.message);
     return { content: "⚠️ 空港の発着予定は現在一時的に利用できません。少し待ってから再度お試しください。" };

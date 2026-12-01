@@ -2,6 +2,7 @@
 import hashlib
 import re
 import time
+from datetime import datetime, timedelta, timezone
 
 MAX_RULES = 50
 SUPPRESS_SECONDS = 20 * 60 * 60
@@ -9,6 +10,11 @@ CONFIRMATIONS_REQUIRED = 2
 CONFIRMATION_MAX_GAP_SECONDS = 5 * 60
 PENDING_RETENTION_SECONDS = 15 * 60
 AIRPORT_RE = re.compile(r"^[A-Z0-9]{3,4}$")
+NARITA_DESTINATION = {
+    "iata_code": "NRT", "icao_code": "RJAA", "name": "Narita",
+    "latitude": 35.7720, "longitude": 140.3929,
+}
+NARITA_ARRIVALS_PATH = "/internal/destination-arrivals/nrt"
 
 def empty_store():
     return {"next_id": 1, "rules": [], "notified": {}, "pending": {}}
@@ -51,6 +57,93 @@ def airport_codes(airport):
 
 def route_matches_destination(route, destination):
     return normalize_airport(destination) in airport_codes((route or {}).get("destination"))
+
+
+def _compact(value):
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def _flight_identity(value, iata_to_icao):
+    flight = _compact(value)
+    match = re.fullmatch(r"([A-Z]{3}|[A-Z0-9]{2})([0-9]{1,6})([A-Z][A-Z0-9]{0,3})?", flight)
+    if not match:
+        return flight
+    airline, number, suffix = match.groups()
+    return iata_to_icao.get(airline, airline) + str(int(number)) + (suffix or "")
+
+
+def _arrival_time(movement):
+    for key in ("revisedTime", "predictedTime", "scheduledTime"):
+        value = movement.get(key) or {}
+        if not isinstance(value, dict):
+            continue
+        for zone, fallback in (("utc", timezone.utc), ("local", timezone(timedelta(hours=9)))):
+            try:
+                stamp = datetime.fromisoformat(str(value.get(zone) or "").replace("Z", "+00:00"))
+                return (stamp if stamp.tzinfo else stamp.replace(tzinfo=fallback)).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def match_narita_arrival(arrivals, aircraft, callsign, iata_to_icao, *, now, eta_minutes):
+    """当日の到着予定と飛行中の便を照合し、曖昧な便・機材の矛盾は除外する。"""
+    live_flight = _flight_identity(callsign, iata_to_icao)
+    live_reg, live_hex = _compact(aircraft.get("r")), _compact(aircraft.get("hex"))
+    matches = {}
+    for row in arrivals:
+        if not isinstance(row, dict):
+            continue
+        status = _compact(row.get("status"))
+        if status in {"CANCELED", "CANCELLED", "DIVERTED", "ARRIVED", "LANDED", "CANCELEDUNCERTAIN"}:
+            continue
+        details = row.get("aircraft") or {}
+        arrival = row.get("arrival") or {}
+        departure = row.get("departure") or {}
+        if not all(isinstance(item, dict) for item in (details, arrival, departure)):
+            continue
+        arrival_airport = arrival.get("airport") or {}
+        if not isinstance(arrival_airport, dict):
+            continue
+        arrival_codes = {_compact(arrival_airport.get(key)) for key in ("iata", "icao")}
+        if arrival_codes - {""} and not arrival_codes.intersection({"NRT", "RJAA"}):
+            continue
+        reg, icao24 = _compact(details.get("reg")), _compact(details.get("icao24") or details.get("modeS"))
+        if (reg and live_reg and reg != live_reg) or (icao24 and live_hex and icao24 != live_hex):
+            continue
+        atc = _flight_identity(row.get("callSign") or row.get("callsign"), iata_to_icao)
+        number = _flight_identity(row.get("number"), iata_to_icao)
+        if atc and atc != live_flight:
+            continue
+        same_aircraft = bool((reg and reg == live_reg) or (icao24 and icao24 == live_hex))
+        same_flight = bool(live_flight and live_flight in {atc, number})
+        if not same_flight:
+            if not same_aircraft or status not in {"DEPARTED", "ENROUTE", "APPROACHING"}:
+                continue
+        eta = _arrival_time(arrival)
+        if eta is None or not now - 30 * 60 <= eta <= now + 6 * 3600:
+            continue
+        if abs(eta - (now + eta_minutes * 60)) > 2 * 3600:
+            continue
+        origin = departure.get("airport") or {}
+        if not isinstance(origin, dict):
+            continue
+        origin_iata, origin_icao = _compact(origin.get("iata")), _compact(origin.get("icao"))
+        if not (origin_iata or origin_icao) or origin_iata == "NRT" or origin_icao == "RJAA":
+            continue
+        flight = _compact(row.get("number")) or _compact(callsign)
+        item = {
+            "origin": {"name": origin.get("name"), "iata_code": origin_iata, "icao_code": origin_icao},
+            "destination": NARITA_DESTINATION,
+            "flight_iata": flight,
+            "arrivals_source": True,
+            "scheduled_arrival": eta,
+            "matched_flight_and_aircraft": same_flight and same_aircraft,
+        }
+        key = (origin_iata or origin_icao, number or atc, eta)
+        if key not in matches or item["matched_flight_and_aircraft"]:
+            matches[key] = item
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 def event_fingerprint(rule, aircraft, route):
     callsign = str(aircraft.get("flight") or "").strip().upper()

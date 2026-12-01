@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import { createHmac } from "node:crypto";
 
 let source = await fs.readFile(new URL("./worker.js", import.meta.url), "utf8");
 const bundledWatchlist = JSON.parse(await fs.readFile(new URL("./watchlist.json", import.meta.url), "utf8"));
@@ -19,7 +20,7 @@ source += `\nexport { cmdAdd, cmdRemove, cmdFind, cmdList, cmdInfo, cmdPriority,
   processAirportAllButton, airportAircraftMatches, airportAircraftDisplayName,
   watchlistAircraftMatches, lookupLiveryName, lifecycleButtonSpec, processLifecycleButton,
   withTimeout, directListResponse, processListFilterModal, handleListPageInteraction,
-  WORKER_BUILD };`;
+  WORKER_BUILD, workerDefault };`;
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const worker = await import(moduleUrl);
 
@@ -704,7 +705,39 @@ const listFilterCommand = worker.menuModalToCommand({
 }, "list-filter");
 assert.equal(listFilterCommand.data.name, "list");
 assert.deepEqual(listFilterCommand.data.options, [{ name: "aircraft", value: "77W" }]);
-assert.equal(worker.WORKER_BUILD, "2026-11-16-category-menu-ui-v17");
+assert.equal(worker.WORKER_BUILD, "2026-12-01-narita-arrival-verification-v18");
+const naritaPath = "/internal/destination-arrivals/nrt";
+const naritaUrl = "https://example.com" + naritaPath;
+const naritaEnv = { DISCORD_BOT_TOKEN: "test-bot-token", AERODATABOX_RAPIDAPI_KEY: "test-api-key" };
+const airportFetch = globalThis.fetch;
+let naritaRequests = 0;
+try {
+  globalThis.fetch = async (endpoint, options) => {
+    naritaRequests++;
+    const url = new URL(endpoint);
+    assert.equal(url.pathname, "/flights/airports/iata/NRT");
+    assert.equal(url.searchParams.get("direction"), "Arrival");
+    assert.equal(url.searchParams.get("withCargo"), "true");
+    assert.equal(options.headers["x-rapidapi-key"], "test-api-key");
+    return Response.json({ arrivals: [{ number: "KD4870" }] });
+  };
+  const stamp = String(Math.floor(Date.now() / 1000));
+  const sign = (time) => createHmac("sha256", naritaEnv.DISCORD_BOT_TOKEN)
+    .update(["aircraft-alert:arrivals:v1", naritaPath, time].join("\n")).digest("hex");
+  const headers = (time, signature) => ({ "X-Arrival-Time": time, "X-Arrival-Signature": signature });
+  for (const auth of [{}, headers(stamp, "0".repeat(64)), headers("1700000000", sign("1700000000"))]) {
+    const denied = await worker.workerDefault.fetch(new Request(naritaUrl, { headers: auth }), naritaEnv);
+    assert.equal(denied.status, 401);
+  }
+  assert.equal(naritaRequests, 0);
+  const board = await worker.workerDefault.fetch(new Request(naritaUrl, { headers: headers(stamp, sign(stamp)) }), naritaEnv);
+  assert.equal(board.status, 200);
+  assert.equal(board.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await board.json(), { arrivals: [{ number: "KD4870" }] });
+  assert.equal(naritaRequests, 1);
+} finally {
+  globalThis.fetch = airportFetch;
+}
 Object.assign(watchlist, {
   a34001: { label: "A340-300-TEST", type: "Airbus A340 313E" },
   a34002: { label: "A340-600-TEST", type: "Airbus A340 642" },
