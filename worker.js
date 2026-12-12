@@ -23,7 +23,7 @@ const UA = "aircraft-alert-worker/1.0";
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-02-airport-arrival-verification-v19";
+const WORKER_BUILD = "2026-12-12-airport-date-input-v20";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -1012,7 +1012,7 @@ async function handleMenuButton(interaction, env, ctx) {
         ["aircraft-search", "機体を検索して登録", "登録記号・便名・機種から検索", "🔍"],
         ["info", "1機の詳しい情報", "登録記号またはICAO24の詳細", "🛩️"],
         ["flight", "便名で飛行中を検索", "現在飛行中の便を検索", "🛫"],
-        ["airport", "空港の発着予定", "到着・出発便を表示", "🏢"],
+        ["airport", "空港の発着予定", "現在または指定日付の到着・出発便を表示", "🏢"],
       ],
     },
     "category-watchlist": {
@@ -1062,7 +1062,7 @@ async function handleMenuButton(interaction, env, ctx) {
   if (action === "help") {
     return json({ type: 4, data: {
       flags: 64,
-      content: "✈️ **主な使い方**\n`機体を検索して登録`：登録記号・便名・機種から検索し、サーバー監視へ登録\n`1機の詳しい情報`：登録記号（小文字・ハイフンなし・一部分も可）またはICAO24の詳細を表示\n`便名で飛行中を検索`：現在ADS-Bで確認できる便を便名から検索\n`空港の発着予定`：現在からの到着・出発便を表示（航空会社・機種で絞り込み可能）\n`登録機の全一覧`：サーバー監視に登録された機体を全件表示\n`登録機を機種で検索`：ICAO/IATAコードや機種名で登録機を絞り込み\n\n例：`B77W` / `77W` / `Boeing 777-300ER` / `A359` / `359`\n従来のスラッシュコマンドも引き続き利用できます。",
+      content: "✈️ **主な使い方**\n`機体を検索して登録`：登録記号・便名・機種から検索し、サーバー監視へ登録\n`1機の詳しい情報`：登録記号（小文字・ハイフンなし・一部分も可）またはICAO24の詳細を表示\n`便名で飛行中を検索`：現在ADS-Bで確認できる便を便名から検索\n`空港の発着予定`：現在から、または日付を指定して表示。期間の入力例は `2026-12-12 15:00 6`（空港現地時刻の15:00から6時間）。航空会社・機種でも絞り込めます。\n`登録機の全一覧`：サーバー監視に登録された機体を全件表示\n`登録機を機種で検索`：ICAO/IATAコードや機種名で登録機を絞り込み\n\n例：`B77W` / `77W` / `Boeing 777-300ER` / `A359` / `359`\n従来のスラッシュコマンドも引き続き利用できます。",
     } });
   }
   if (action === "list") {
@@ -1663,7 +1663,7 @@ function menuModal(action) {
       rows: [
         textInput("airport", "空港コード", "例: HND / RJTT", true, 4),
         textInput("type", "表示する便（省略可）", "both / arrival / departure", false, 9),
-        textInput("hours", "時間範囲（省略可・1〜12時間）", "例: 3", false, 2),
+        textInput("period", "日付・開始時刻・時間数（省略可）", "例: 2026-12-12 / 2026-12-12 15:00 6 / 3", false, 32),
         textInput("airline", "航空会社（省略可）", "例: ANA / NH / JAL", false, 40),
         textInput("aircraft", "機種・ICAO/IATAコード", "例: B773 / 77W / A359 / 32Q", false, 40),
       ],
@@ -2201,9 +2201,25 @@ async function handleDestinationArrivals(request, env, path) {
 async function cmdAirport(o, env) {
   const code = String(o.airport || "").trim().toUpperCase();
   const direction = String(o.type || "both").toLowerCase();
-  const date = String(o.date || "").trim();
-  const startTime = String(o.start_time || "").trim() || "00:00";
-  const hours = Math.max(1, Math.min(Number(o.hours) || (date ? 12 : 3), 12));
+  let date = String(o.date || "").trim();
+  let start = String(o.start_time || "").trim();
+  let hoursValue = o.hours;
+  const period = String(o.period || "").trim();
+  if (period) {
+    const input = period.match(/^(?:(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?(?:\s+(\d{1,2}))?|(\d{1,2}))$/);
+    if (!input) {
+      return { content: "⚠️ 日付は `2026-12-12`、時刻・時間数も指定するときは `2026-12-12 15:00 6` のように入力してください。現在から検索する場合は `3` のように時間数だけ指定できます。" };
+    }
+    const [, inputDate, inputTime, datedHours, relativeHours] = input;
+    date = inputDate || "";
+    start = inputTime || "";
+    hoursValue = datedHours ?? relativeHours;
+    if (hoursValue !== undefined && (Number(hoursValue) < 1 || Number(hoursValue) > 12)) {
+      return { content: "⚠️ 時間数は1〜12の範囲で入力してください。" };
+    }
+  }
+  const startTime = start || "00:00";
+  const hours = Math.max(1, Math.min(Number(hoursValue) || (date ? 12 : 3), 12));
   const airline = String(o.airline || "").trim();
   const aircraft = String(o.aircraft || "").trim();
   const showAll = o.show_all === true;
@@ -2213,7 +2229,7 @@ async function cmdAirport(o, env) {
   if (date && !isValidLocalDate(date)) {
     return { content: "⚠️ 日付は `YYYY-MM-DD` 形式の実在する日付で指定してください。例: `2026-10-03`" };
   }
-  if (o.start_time && !date) {
+  if (start && !date) {
     return { content: "⚠️ `start_time`を使用する場合は`date`も指定してください。" };
   }
   if (date && !/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)) {

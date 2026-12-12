@@ -435,6 +435,35 @@ assert.match(result.content, /現在一時的に利用できません/);
 result = await worker.cmdAirport({ airport: "HND", date: "2026-10-03", start_time: "15:00", hours: 6 }, { ...env, AERODATABOX_RAPIDAPI_KEY: "test" });
 assert.match(airportRequestUrl, /2026-10-03T15%3A00\/2026-10-03T21%3A00/);
 assert.match(result.content, /2026-10-03 15:00から6時間/);
+const airportEnv = { ...env, AERODATABOX_RAPIDAPI_KEY: "test" };
+const fromAirportModal = (fields) => Object.fromEntries(worker.menuModalToCommand({
+  data: { components: Object.entries(fields).map(([custom_id, value]) => ({
+    components: [{ custom_id, value }],
+  })) },
+}, "airport").data.options.map(({ name, value }) => [name, value]));
+for (const [period, path] of [
+  ["2026-12-15", /2026-12-15T00%3A00\/2026-12-15T12%3A00/],
+  ["2026-12-15 20:00 6", /2026-12-15T20%3A00\/2026-12-16T02%3A00/],
+]) {
+  await worker.cmdAirport(fromAirportModal({ airport: "RJBB", period, type: "arrival" }), airportEnv);
+  assert.match(new URL(airportRequestUrl).pathname, path);
+  assert.equal(new URL(airportRequestUrl).searchParams.get("direction"), "Arrival");
+}
+for (const [period, duration] of [["", "180"], ["4", "240"]]) {
+  await worker.cmdAirport(fromAirportModal({ airport: "RJBB", period }), airportEnv);
+  assert.equal(new URL(airportRequestUrl).searchParams.get("durationMinutes"), duration);
+}
+const previousAirportUrl = airportRequestUrl;
+for (const [period, error] of [
+  ["2026/12/15", /のように入力/],
+  ["2026-02-30", /実在する日付/],
+  ["2026-12-15 24:00", /24時間表記/],
+  ["2026-12-15 00:00 13", /1〜12/],
+]) {
+  const invalid = await worker.cmdAirport({ airport: "RJBB", period }, airportEnv);
+  assert.match(invalid.content, error);
+  assert.equal(airportRequestUrl, previousAirportUrl);
+}
 const airlineSchedule = {
   airport: { iata: "HND", icao: "RJTT", name: "Haneda" },
   arrivals: [
@@ -705,7 +734,15 @@ const listFilterCommand = worker.menuModalToCommand({
 }, "list-filter");
 assert.equal(listFilterCommand.data.name, "list");
 assert.deepEqual(listFilterCommand.data.options, [{ name: "aircraft", value: "77W" }]);
-assert.equal(worker.WORKER_BUILD, "2026-12-02-airport-arrival-verification-v19");
+const airportModalResponse = await worker.handleMenuButton({
+  data: { custom_id: "menu|select", values: ["airport"] },
+}, {}, {});
+const airportModal = await airportModalResponse.json();
+assert.equal(airportModal.type, 9);
+assert.equal(airportModal.data.custom_id, "menu_modal|airport");
+assert.deepEqual(airportModal.data.components.map(row => row.components[0].custom_id),
+  ["airport", "type", "period", "airline", "aircraft"]);
+assert.equal(worker.WORKER_BUILD, "2026-12-12-airport-date-input-v20");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
 const kansaiIataPath = "/internal/destination-arrivals/kix";
