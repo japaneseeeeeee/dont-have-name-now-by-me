@@ -23,7 +23,7 @@ const UA = "aircraft-alert-worker/1.0";
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-12-airport-date-input-v20";
+const WORKER_BUILD = "2026-12-13-watchlist-airport-schedule-v21";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -809,7 +809,7 @@ async function processListPageButton(interaction, env) {
 
 async function processAirportAllButton(interaction, env) {
   try {
-    const [, code, direction, hoursText, dateText, startTimeText] =
+    const [, code, direction, hoursText, dateText, startTimeText, mode] =
       String(interaction.data?.custom_id || "").split("|");
     const filterLine = String(interaction.message?.content || "")
       .split("\n")
@@ -827,6 +827,7 @@ async function processAirportAllButton(interaction, env) {
       start_time: startTimeText === "-" ? "" : startTimeText,
       airline: filters.airline || "",
       aircraft: filters.aircraft || "",
+      watchlist_only: mode === "watchlist",
       show_all: true,
     }, env);
     await editOriginal(interaction, message);
@@ -1013,6 +1014,7 @@ async function handleMenuButton(interaction, env, ctx) {
         ["info", "1機の詳しい情報", "登録記号またはICAO24の詳細", "🛩️"],
         ["flight", "便名で飛行中を検索", "現在飛行中の便を検索", "🛫"],
         ["airport", "空港の発着予定", "現在または指定日付の到着・出発便を表示", "🏢"],
+        ["airport-watchlist", "登録機の発着予定", "サーバー登録機だけの到着・出発便を表示", "📋"],
       ],
     },
     "category-watchlist": {
@@ -1689,7 +1691,9 @@ function menuModal(action) {
       ],
     },
   };
-  const definition = definitions[action];
+  const definition = action === "airport-watchlist"
+    ? { ...definitions.airport, title: "登録機の発着予定" }
+    : definitions[action];
   if (!definition) return null;
   return { custom_id: `menu_modal|${action}`, title: definition.title, components: definition.rows };
 }
@@ -1706,7 +1710,8 @@ function menuModalToCommand(interaction, command) {
       if (name === "enabled") return { name, value: ["on", "true", "1", "yes"].includes(value.toLowerCase()) };
       return { name, value };
     });
-  const commandName = ["airport-date", "airport-airline"].includes(command)
+  if (command === "airport-watchlist") options.push({ name: "watchlist_only", value: true });
+  const commandName = ["airport-date", "airport-airline", "airport-watchlist"].includes(command)
     ? "airport"
     : command === "list-filter" ? "list" : command;
   return { ...interaction, data: { name: commandName, options } };
@@ -2223,6 +2228,7 @@ async function cmdAirport(o, env) {
   const airline = String(o.airline || "").trim();
   const aircraft = String(o.aircraft || "").trim();
   const showAll = o.show_all === true;
+  const watchlistOnly = o.watchlist_only === true;
   if (!/^[A-Z]{3,4}$/.test(code)) {
     return { content: "⚠️ 空港は3文字のIATA（例: HND）または4文字のICAO（例: RJTT）で指定してください。" };
   }
@@ -2263,7 +2269,7 @@ async function cmdAirport(o, env) {
     console.error("airport schedule failed:", err?.name, err?.message);
     return { content: "⚠️ 空港の発着予定は現在一時的に利用できません。少し待ってから再度お試しください。" };
   }
-  if (response.status === 204 || response.status === 404) {
+  if (response.status === 404) {
     return { content: `❓ 空港 \`${code}\` の発着予定は見つかりませんでした。コードを確認してください。` };
   }
   if (!response.ok) {
@@ -2271,12 +2277,13 @@ async function cmdAirport(o, env) {
     const hint = [401, 403, 429].includes(response.status) ? "APIキー・契約枠・利用上限を確認してください。" : "少し待ってから再試行してください。";
     return { content: `⚠️ 空港の発着予定は現在一時的に利用できません。${hint}` };
   }
-  const schedule = await response.json();
+  const schedule = response.status === 204 ? { arrivals: [], departures: [] } : await response.json();
   const { data: watchlist } = await readWatchlist(env);
   return buildAirportMessage(code, hours, direction, schedule, watchlist, {
     airline,
     aircraft,
     showAll,
+    watchlistOnly,
     date,
     startTime,
   });
@@ -2910,16 +2917,37 @@ function buildFlightEmbed(ac, route) {
   };
 }
 
-function watchlistBadge(watchlist, movement) {
-  const aircraft = movement?.aircraft || {};
-  const icao24 = String(aircraft.modeS || aircraft.icao24 || "").toLowerCase();
-  const registration = String(aircraft.reg || aircraft.registration || "").replace(/[\s-]/g, "").toUpperCase();
-  let entry = icao24 ? watchlist[icao24] : null;
-  if (!entry && registration) {
-    entry = Object.values(watchlist).find((value) =>
-      normalize(value).label.replace(/[\s-]/g, "").toUpperCase() === registration,
-    );
+function airportWatchlistIndex(watchlist) {
+  const byHex = new Map();
+  const byRegistration = new Map();
+  for (const [icao24, entry] of Object.entries(watchlist)) {
+    if (!entry) continue;
+    if (HEX6.test(icao24)) byHex.set(icao24.toLowerCase(), entry);
+    const registration = normalizeRegistration(normalize(entry).label);
+    if (registration) {
+      byRegistration.set(registration, byRegistration.has(registration) ? null : entry);
+    }
   }
+  return { byHex, byRegistration };
+}
+
+function airportWatchlistMatch(index, item, movement, strict) {
+  const specific = movement?.aircraft || {};
+  const general = item?.aircraft || {};
+  const icao24 = [specific, general].flatMap(ac => [ac.modeS, ac.icao24, ac.hexIcao])
+    .map(value => String(value || "").trim().toLowerCase()).find(value => HEX6.test(value));
+  const registration = String(
+    specific.reg || specific.registration || general.reg || general.registration || "",
+  ).trim().toUpperCase();
+  const byRegistration = index.byRegistration.get(normalizeRegistration(registration));
+  const byHex = index.byHex.get(icao24);
+  if (strict && icao24 && (!byHex || (byRegistration && byHex !== byRegistration))) return null;
+  const entry = byHex || byRegistration;
+  if (!entry) return null;
+  return { entry, registration: registration || normalize(entry).label };
+}
+
+function airportWatchlistBadge(entry) {
   if (!entry) return "";
   const priority = effectivePriority(entry);
   return priority === "SPECIAL" ? " 🚨SPECIAL" : priority === "WATCH" ? " 👁️WATCH" : " 👁️監視中";
@@ -3426,7 +3454,7 @@ function airportStatusIcon(item) {
   return "🟡";
 }
 
-function airportFlightLine(item, kind, watchlist) {
+function airportFlightLine(item, kind, match, showRegistration) {
   const movement = kind === "arrival" ? item.arrival : item.departure;
   const opposite = kind === "arrival" ? item.departure?.airport : item.arrival?.airport;
   const scheduled = hhmmOf(scheduledMovementTime(movement));
@@ -3440,12 +3468,11 @@ function airportFlightLine(item, kind, watchlist) {
       : hhmm;
   const flight = item.number || item.callSign || "便名不明";
   const airport = opposite?.iata || opposite?.icao || "---";
-  const aircraft = airportAircraft(item, movement);
   const type = airportAircraftDisplayName(item, movement);
   const icon = airportStatusIcon(item);
   const gate = movement?.gate ? ` G${movement.gate}` : "";
-  const badgeMovement = { ...movement, aircraft: Object.keys(aircraft).length ? aircraft : movement?.aircraft };
-  return `${icon} \`${timeText}\` **${flight}** ${kind === "arrival" ? "←" : "→"} ${airport}${type ? ` · ${type}` : ""}${gate}${watchlistBadge(watchlist, badgeMovement)}`;
+  const registration = showRegistration && match?.registration ? ` · \`${match.registration}\`` : "";
+  return `${icon} \`${timeText}\` **${flight}** ${kind === "arrival" ? "←" : "→"} ${airport}${registration}${type ? ` · ${type}` : ""}${gate}${airportWatchlistBadge(match?.entry)}`;
 }
 
 function splitAirportMessages(header, sections, footer) {
@@ -3474,22 +3501,27 @@ function buildAirportMessage(code, hours, direction, schedule, watchlist, filter
   let hasOmittedFlights = false;
   const airlineFilter = String(filters.airline || "").toUpperCase();
   const aircraftFilter = String(filters.aircraft || "").trim();
+  const aircraftIndex = airportWatchlistIndex(watchlist);
   for (const [label, kind, flights] of groups) {
-    const filtered = flights.filter((item) => {
+    const filtered = [];
+    for (const item of flights) {
       const movement = kind === "arrival" ? item.arrival : item.departure;
-      return (!airlineFilter || airportAirlineText(item).includes(airlineFilter))
-        && airportAircraftMatches(item, movement, aircraftFilter);
-    });
-    const sorted = [...filtered].sort((a, b) => movementTime(kind === "arrival" ? a.arrival : a.departure).localeCompare(movementTime(kind === "arrival" ? b.arrival : b.departure)));
-    matchedCount += sorted.length;
-    const visible = filters.showAll ? sorted : sorted.slice(0, 12);
-    const lines = visible.map((item) => airportFlightLine(item, kind, watchlist));
-    const isOmitted = !filters.showAll && sorted.length > visible.length;
+      if (airlineFilter && !airportAirlineText(item).includes(airlineFilter)) continue;
+      if (!airportAircraftMatches(item, movement, aircraftFilter)) continue;
+      const match = airportWatchlistMatch(aircraftIndex, item, movement, filters.watchlistOnly);
+      if (filters.watchlistOnly && !match) continue;
+      filtered.push({ item, match, time: movementTime(movement) });
+    }
+    filtered.sort((a, b) => a.time.localeCompare(b.time));
+    matchedCount += filtered.length;
+    const visible = filters.showAll ? filtered : filtered.slice(0, 12);
+    const lines = visible.map(({ item, match }) => airportFlightLine(item, kind, match, filters.watchlistOnly));
+    const isOmitted = !filters.showAll && filtered.length > visible.length;
     hasOmittedFlights ||= isOmitted;
     const omitted = isOmitted
-      ? `\n…ほか ${sorted.length - visible.length}便（下のボタンで全便表示）`
+      ? `\n…ほか ${filtered.length - visible.length}便（下のボタンで全便表示）`
       : "";
-    sections.push(`**${kind === "arrival" ? "🛬" : "🛫"} ${label}（${sorted.length}便）**\n${lines.length ? lines.join("\n") : "該当便なし"}${omitted}`);
+    sections.push(`**${kind === "arrival" ? "🛬" : "🛫"} ${label}（${filtered.length}便）**\n${lines.length ? lines.join("\n") : "該当便なし"}${omitted}`);
   }
   const airport = schedule.airport || {};
   const title = airport.name ? `${airport.name}（${airport.iata || code} / ${airport.icao || code}）` : code;
@@ -3502,11 +3534,13 @@ function buildAirportMessage(code, hours, direction, schedule, watchlist, filter
   const rangeLabel = filters.date
     ? `${filters.date} ${filters.startTime || "00:00"}から${hours}時間（空港現地時刻）`
     : `今から${hours}時間`;
-  const header = `🏢 **${title} 発着予定**（${rangeLabel}・${matchedCount}便）${filterLine}\n${legend}`;
+  const heading = filters.watchlistOnly ? "登録機の発着予定" : "発着予定";
+  const watchlistNote = filters.watchlistOnly ? "\n機体番号またはICAO24でサーバー登録機と照合しています。" : "";
+  const header = `🏢 **${title} ${heading}**（${rangeLabel}・${matchedCount}便）${filterLine}\n${legend}${watchlistNote}`;
   const messages = splitAirportMessages(header, sections, "Data: AeroDataBox");
   return {
     content: messages[0] || `${header}\n\n該当便なし`,
-    followups: messages.slice(1).map((content) => ({ content })),
+    followups: messages.slice(1).map((content) => ({ content, ...(filters.watchlistOnly ? { flags: 64 } : {}) })),
     components: hasOmittedFlights ? [{
       type: 1,
       components: [{
@@ -3519,6 +3553,7 @@ function buildAirportMessage(code, hours, direction, schedule, watchlist, filter
           String(hours),
           filters.date || "-",
           filters.date ? (filters.startTime || "00:00") : "-",
+          ...(filters.watchlistOnly ? ["watchlist"] : []),
         ].join("|"),
         emoji: { name: "📋" },
         label: `全便を表示（${matchedCount}便）`,

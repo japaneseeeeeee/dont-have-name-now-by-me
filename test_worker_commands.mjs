@@ -661,6 +661,63 @@ assert.match(editedOriginalPayload.content, /NH113/);
 assert.deepEqual(editedOriginalPayload.components, []);
 assert.ok(airportFollowupPayloads.every((payload) => payload.flags === 64));
 
+const normalAirportSchedule = airportSchedule;
+watchlist["def456"] = { label: "N123AB", type: "Boeing 777-300ER" };
+const airportWatchlistOptions = {
+  airport: "NRT", period: "2026-12-13 08:00 6", watchlist_only: true,
+};
+const arrival = {
+  aircraft: { reg: "ja-0001", model: "Boeing 777-300ER" },
+  departure: { airport: { iata: "KIX" } },
+  arrival: { scheduledTime: { local: "2026-12-13T09:00" } },
+};
+airportSchedule = {
+  airport: { iata: "NRT", icao: "RJAA", name: "Narita" },
+  arrivals: [
+    { ...arrival, number: "TST101" },
+    { ...arrival, number: "TST102", aircraft: { model: "Boeing 777-300ER" } },
+    { ...arrival, number: "TST103", aircraft: { reg: "JA0001", icao24: "abc124" } },
+    { ...arrival, number: "TST104", aircraft: { reg: "JA0001", icao24: "def456" } },
+  ],
+  departures: [{
+    number: "TST201",
+    departure: {
+      aircraft: { modeS: "DEF456", icaoTypeCode: "B77W" },
+      scheduledTime: { local: "2026-12-13T10:00" },
+    },
+    arrival: { airport: { iata: "HNL" } },
+  }],
+};
+result = await worker.cmdAirport(airportWatchlistOptions, airportEnv);
+assert.match(result.content, /登録機の発着予定.*2便/);
+assert.match(result.content, /TST101.*← KIX.*JA-0001/);
+assert.match(result.content, /TST201.*→ HNL.*N123AB/);
+assert.doesNotMatch(result.content, /TST102|TST103|TST104/);
+const departureOnly = await worker.cmdAirport({ ...airportWatchlistOptions, type: "departure" }, airportEnv);
+assert.match(departureOnly.content, /TST201/);
+assert.doesNotMatch(departureOnly.content, /TST101/);
+airportSchedule.arrivals.push(...Array.from({ length: 13 }, (_, i) => ({
+  ...arrival,
+  number: `TST${300 + i}`,
+})));
+result = await worker.cmdAirport(airportWatchlistOptions, airportEnv);
+const listAllRegistered = result.components[0].components[0];
+assert.equal(listAllRegistered.custom_id, "airportall|NRT|both|6|2026-12-13|08:00|watchlist");
+editedOriginalPayload = null;
+airportFollowupPayloads = [];
+await worker.processAirportAllButton({
+  application_id: "app",
+  token: "token",
+  data: { custom_id: listAllRegistered.custom_id },
+  message: { content: result.content },
+}, airportEnv);
+const fullRegisteredList = [editedOriginalPayload, ...airportFollowupPayloads].map(item => item.content).join("\n");
+assert.match(fullRegisteredList, /TST312/);
+assert.doesNotMatch(fullRegisteredList, /TST102|TST103|TST104/);
+assert.ok(airportFollowupPayloads.every(payload => payload.flags === 64));
+airportSchedule = normalAirportSchedule;
+delete watchlist["def456"];
+
 result = await worker.cmdInfo({ aircraft: "" }, env);
 assert.match(result.content, /使い方/);
 result = await worker.cmdInfo({ aircraft: "gezbz" }, env, interaction);
@@ -742,7 +799,22 @@ assert.equal(airportModal.type, 9);
 assert.equal(airportModal.data.custom_id, "menu_modal|airport");
 assert.deepEqual(airportModal.data.components.map(row => row.components[0].custom_id),
   ["airport", "type", "period", "airline", "aircraft"]);
-assert.equal(worker.WORKER_BUILD, "2026-12-12-airport-date-input-v20");
+const watchlistAirportModalResponse = await worker.handleMenuButton({
+  data: { custom_id: "menu|select", values: ["airport-watchlist"] },
+}, {}, {});
+const watchlistAirportModal = await watchlistAirportModalResponse.json();
+assert.equal(watchlistAirportModal.type, 9);
+assert.equal(watchlistAirportModal.data.custom_id, "menu_modal|airport-watchlist");
+assert.deepEqual(watchlistAirportModal.data.components, airportModal.data.components);
+const watchlistAirportCommand = worker.menuModalToCommand({
+  data: { components: [{ components: [{ custom_id: "airport", value: "NRT" }] }] },
+}, "airport-watchlist");
+assert.equal(watchlistAirportCommand.data.name, "airport");
+assert.deepEqual(watchlistAirportCommand.data.options, [
+  { name: "airport", value: "NRT" },
+  { name: "watchlist_only", value: true },
+]);
+assert.equal(worker.WORKER_BUILD, "2026-12-13-watchlist-airport-schedule-v21");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
 const kansaiIataPath = "/internal/destination-arrivals/kix";
