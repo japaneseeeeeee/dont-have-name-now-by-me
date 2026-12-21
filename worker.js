@@ -1,6 +1,7 @@
 import BUNDLED_WATCHLIST from "./watchlist.json";
 import { adminLink, handleAdminRequest, AdminStatusStore, trackedWorkerFetch, recordWorkerRequest,
   cachedAirportResponse, saveAirportResponse, cachedArrivalBoard } from "./admin_store.mjs";
+import { fetchAirLabsArrivals } from "./airlabs.mjs";
 export { AdminStatusStore };
 
 /**
@@ -27,7 +28,7 @@ const METRICS_ENV = Symbol("metrics-env");
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-21-admin-dashboard-v26";
+const WORKER_BUILD = "2026-12-22-airlabs-v27";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -2216,7 +2217,14 @@ async function handleDestinationArrivals(request, env, path) {
   if (!(await crypto.subtle.verify("HMAC", key, signatureBytes, message))) {
     return new Response(null, { status: 401, headers: noStore });
   }
-  if (new URL(request.url).searchParams.get("cache") === "only") {
+  const params = new URL(request.url).searchParams;
+  if (params.get("provider") === "airlabs") {
+    const result = await fetchAirLabsArrivals(env, airport);
+    if (result.status !== 200) return new Response(null, { status: result.status, headers: noStore });
+    const { status, ...payload } = result;
+    return Response.json(payload, { headers: noStore });
+  }
+  if (params.get("cache") === "only") {
     const cached = await cachedArrivalBoard(env, airport);
     if (!cached) return new Response(null, { status: 404, headers: noStore });
     return Response.json({ arrivals: cached.arrivals, fetched_at: cached.captured_at / 1000,

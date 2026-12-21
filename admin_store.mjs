@@ -7,6 +7,7 @@ const API_PATH = "/admin/api/status";
 const ROOT = "https://aircraft-alert.rwy-jp.workers.dev";
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const DAY = 86400000;
+const AIRLABS_DAILY_LIMIT = 20;
 
 function dateJst(stamp = Date.now()) {
   return new Date(stamp + 9 * 3600000).toISOString().slice(0, 10);
@@ -64,6 +65,10 @@ async function safeStoreRequest(env, path, method = "GET", data) {
     console.warn("Admin status storage:", error?.name);
     return null;
   }
+}
+
+export async function reserveAirLabsRequest(env) {
+  return safeStoreRequest(env, "/airlabs-budget", "POST");
 }
 
 export async function recordWorkerRequest(env, service, status, elapsed = 0) {
@@ -125,7 +130,7 @@ export async function handleAdminRequest(request, env, path, build) {
     if (!(await verifyAdminSession(env, token))) return Response.json({ error: "管理者認証が必要です" }, { status: 401, headers: NO_STORE });
     const status = await safeStoreRequest(env, "/summary");
     if (!status) return Response.json({ error: "集計ストレージに接続できません" }, { status: 503, headers: NO_STORE });
-    return Response.json({ ...status, worker_build: build, server_time: Date.now() }, { headers: NO_STORE });
+    return Response.json({ ...status, worker_build: build, server_time: Date.now(), airlabs_configured: Boolean(env.AIRLABS_API_KEY) }, { headers: NO_STORE });
   }
   if ((path === SNAPSHOT_PATH || path === ACTION_USAGE_PATH) && request.method === "POST") {
     const stamp = request.headers.get("X-Snapshot-Time") || "";
@@ -161,6 +166,18 @@ export class AdminStatusStore {
   async fetch(request) {
     const { pathname, searchParams } = new URL(request.url);
     const now = Date.now();
+    if (pathname === "/airlabs-budget" && request.method === "POST") {
+      const date = dateJst(now);
+      const result = await this.storage.transaction(async txn => {
+        const previous = await txn.get("airlabs-budget");
+        const used = previous?.date === date ? previous.used : 0;
+        if (used >= AIRLABS_DAILY_LIMIT) return { allowed: false, used, limit: AIRLABS_DAILY_LIMIT, date };
+        const next = { used: used + 1, limit: AIRLABS_DAILY_LIMIT, date };
+        await txn.put("airlabs-budget", next);
+        return { allowed: true, ...next };
+      });
+      return Response.json(result);
+    }
     if (pathname === "/usage" && request.method === "POST") {
       const row = await request.json();
       const name = String(row.service || "その他").slice(0, 60);
@@ -251,7 +268,9 @@ export class AdminStatusStore {
         return { providers, days, date: today };
       };
       const latest = await this.storage.get("snapshot") || null;
-      return Response.json({ mac: latest, worker: summary("usage"), actions: summary("actions") });
+      const airlabsBudget = await this.storage.get("airlabs-budget");
+      return Response.json({ mac: latest, worker: summary("usage"), actions: summary("actions"),
+        airlabs_budget: { used: airlabsBudget?.date === today ? airlabsBudget.used : 0, limit: AIRLABS_DAILY_LIMIT, date: today } });
     }
     if (pathname === "/airport-cache" && request.method === "GET") {
       const item = await this.storage.get(`cache:${searchParams.get("key")}`);

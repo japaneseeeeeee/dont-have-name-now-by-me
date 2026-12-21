@@ -10,6 +10,7 @@ source = source.replace(
   `const BUNDLED_WATCHLIST = ${JSON.stringify(bundledWatchlist)};`,
 );
 source = source.replaceAll('"./admin_store.mjs"', JSON.stringify(new URL("./admin_store.mjs", import.meta.url).href));
+source = source.replaceAll('"./airlabs.mjs"', JSON.stringify(new URL("./airlabs.mjs", import.meta.url).href));
 source = source.replace("export default {", "const workerDefault = {");
 source += `\nexport { cmdAdd, cmdRemove, cmdFind, cmdList, cmdInfo, cmdPriority, cmdSpecial,
   cmdSpecialList, cmdNationwide, cmdFlight, cmdAirport, cmdAircraftSearch,
@@ -834,7 +835,7 @@ assert.deepEqual(watchlistAirportCommand.data.options, [
   { name: "airport", value: "NRT" },
   { name: "watchlist_only", value: true },
 ]);
-assert.equal(worker.WORKER_BUILD, "2026-12-21-admin-dashboard-v26");
+assert.equal(worker.WORKER_BUILD, "2026-12-22-airlabs-v27");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
 const kansaiIataPath = "/internal/destination-arrivals/kix";
@@ -863,6 +864,12 @@ try {
     headers: headers(stamp, sign(stamp)),
   }), naritaEnv);
   assert.equal(wrongAirport.status, 401);
+  const missingAirLabs = await worker.workerDefault.fetch(new Request(naritaUrl + "?provider=airlabs", {
+    headers: headers(stamp, sign(stamp)),
+  }), naritaEnv);
+  assert.equal(missingAirLabs.status, 501);
+  const unauthorizedAirLabs = await worker.workerDefault.fetch(new Request(naritaUrl + "?provider=airlabs"), naritaEnv);
+  assert.equal(unauthorizedAirLabs.status, 401);
   assert.equal(arrivalRequests.length, 0);
   for (const path of [naritaPath, kansaiIataPath, kansaiIcaoPath]) {
     const board = await worker.workerDefault.fetch(new Request("https://example.com" + path, {

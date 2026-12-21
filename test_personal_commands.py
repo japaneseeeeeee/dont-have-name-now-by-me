@@ -638,6 +638,7 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             patch.object(discord_bot, "load_locked_json", return_value=store),
             patch.object(discord_bot, "save_locked_json"),
             patch.object(discord_bot, "fetch_destination_arrivals", side_effect=lambda code: [{"airport": code}]) as fetch,
+            patch.object(discord_bot, "get_airlabs_destination_arrivals", AsyncMock(return_value=[])),
         ):
             self.assertEqual(await discord_bot.get_destination_arrivals(nrt, now), [{"airport": "NRT"}])
             self.assertEqual(await discord_bot.get_destination_arrivals(kix, now), [{"airport": "KIX"}])
@@ -649,6 +650,63 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args for call in fetch.call_args_list], [("NRT",), ("KIX",)])
             self.assertNotIn("narita_arrival_budget", store)
             self.assertEqual(store["destination_arrival_budget"]["count"], 4)
+
+    async def test_airlabs_fallback_uses_separate_cache_after_adb_limit(self):
+        now = datetime(2026, 12, 22, 1, tzinfo=timezone.utc).timestamp()
+        airport = discord_bot.resolve_destination_airport("NRT")
+        primary = {"number": "OZ106"}
+        secondary = {"number": "KD9804", "_arrival_provider": "AirLabs"}
+        self.store = {"destination_arrival_budget": {"date": "2026-12-22", "count": 4},
+                      "arrival_snapshots": {"RJAA": {"fetched_at": now - 7200, "rows": [primary]}}}
+        with (
+            patch.object(discord_bot, "TOKEN", "test-token"),
+            patch.object(discord_bot, "_destination_arrivals_cache", {}),
+            patch.object(discord_bot, "_airlabs_arrivals_cache", {}),
+            patch.object(discord_bot, "fetch_destination_arrivals") as adb,
+            patch.object(discord_bot, "fetch_airlabs_destination_arrivals", return_value={
+                "arrivals": [secondary], "source": "AirLabs", "fetched_at": now,
+            }) as airlabs,
+        ):
+            self.assertEqual(await discord_bot.get_destination_arrivals(airport, now), [primary, secondary])
+            self.assertEqual(await discord_bot.get_destination_arrivals(airport, now + 30), [primary, secondary])
+            adb.assert_not_called()
+            airlabs.assert_called_once_with("NRT")
+        self.assertEqual(self.store["destination_arrival_budget"]["count"], 4)
+        self.assertEqual(self.store["arrival_snapshots"]["RJAA"]["rows"], [primary])
+        self.assertEqual(self.store["airlabs_arrival_snapshots"]["RJAA"]["rows"], [secondary])
+
+    async def test_airlabs_fallback_after_aerodatabox_error(self):
+        now = datetime(2026, 12, 22, 1, tzinfo=timezone.utc).timestamp()
+        airport = discord_bot.resolve_destination_airport("KIX")
+        row = {"number": "KD9804", "_arrival_provider": "AirLabs"}
+        with (
+            patch.object(discord_bot, "TOKEN", "test-token"),
+            patch.object(discord_bot, "_destination_arrivals_cache", {}),
+            patch.object(discord_bot, "_airlabs_arrivals_cache", {}),
+            patch.object(discord_bot, "fetch_destination_arrivals", side_effect=discord_bot.requests.RequestException()),
+            patch.object(discord_bot, "fetch_airlabs_destination_arrivals", return_value={
+                "arrivals": [row], "source": "AirLabs", "fetched_at": now,
+            }) as airlabs,
+        ):
+            self.assertEqual(await discord_bot.get_destination_arrivals(airport, now), [row])
+            airlabs.assert_called_once_with("KIX")
+        self.assertEqual(self.store["destination_arrival_budget"]["count"], 1)
+        self.assertEqual(self.store["airlabs_arrival_snapshots"]["RJBB"]["rows"], [row])
+
+    def test_airlabs_no_aircraft_info_does_not_override_existing_adb_aircraft_mismatch(self):
+        now = datetime(2026, 12, 22, 1, tzinfo=timezone.utc).timestamp()
+        airport = discord_bot.resolve_destination_airport("NRT")
+        airlabs_row = {"number": "KD9804", "status": "Unknown", "_arrival_provider": "AirLabs",
+                       "departure": {"airport": {"iata": "ICN"}},
+                       "arrival": {"airport": {"iata": "NRT"}, "scheduledTime": {"local": "2026-12-22T11:00"}}}
+        wrong_aircraft = {**airlabs_row, "_arrival_provider": "AeroDataBox", "aircraft": {"reg": "N805SN"}}
+        aircraft = {"r": "N804SN", "hex": "aaf256"}
+        def match(rows):
+            return discord_bot.match_scheduled_arrival(rows, aircraft, "WGN9804", discord_bot.IATA_TO_ICAO,
+                                                       airport=airport, now=now, eta_minutes=60)
+        self.assertEqual(match([airlabs_row])["arrival_provider"], "AirLabs")
+        self.assertIsNone(match([wrong_aircraft, airlabs_row]))
+        self.assertEqual(match([{**wrong_aircraft, "aircraft": {"reg": "N804SN"}}, airlabs_row])["arrival_provider"], "AeroDataBox")
 
     def test_airport_directory_resolves_an_airport_outside_the_local_set(self):
         csv_data = (

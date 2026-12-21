@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { createHmac, createHash } from "node:crypto";
 import {
   AdminStatusStore, adminLink, verifyAdminSession, handleAdminRequest,
-  recordWorkerRequest, cachedAirportResponse, saveAirportResponse, cachedArrivalBoard,
+  recordWorkerRequest, cachedAirportResponse, saveAirportResponse, cachedArrivalBoard, reserveAirLabsRequest,
 } from "./admin_store.mjs";
+import { fetchAirLabsArrivals } from "./airlabs.mjs";
 
 const records = new Map();
 const storage = {
@@ -74,4 +75,52 @@ assert.equal(cache.cached, null);
 await saveAirportResponse(env, { key: cache.key, endpoint, query, status: 200, payload: { arrivals: [{ number: "TEST1" }], departures: [] } });
 assert.equal((await cachedAirportResponse(env, endpoint, query)).cached.payload.arrivals[0].number, "TEST1");
 assert.equal((await cachedArrivalBoard(env, "RJAA")).arrivals[0].number, "TEST1");
-console.log("Admin dashboard authentication, telemetry and airport cache tests passed.");
+const airlabsEnv = { ...env, AIRLABS_API_KEY: "mock-airlabs-key" };
+assert.equal((await fetchAirLabsArrivals(env, "NRT")).status, 501);
+const originalFetch = globalThis.fetch;
+const offsets = [];
+try {
+  globalThis.fetch = async (endpoint) => {
+    const url = new URL(endpoint);
+    assert.equal(url.hostname, "airlabs.co");
+    assert.equal(url.searchParams.get("api_key"), airlabsEnv.AIRLABS_API_KEY);
+    const offset = Number(url.searchParams.get("offset"));
+    offsets.push(offset);
+    if (url.searchParams.get("arr_iata") === "KIX") {
+      return Response.json({ error: { code: "month_limit_exceeded" } });
+    }
+    assert.equal(url.searchParams.get("arr_iata"), "NRT");
+    const rows = Array.from({ length: offset === 0 ? 50 : 1 }, (_, i) => ({
+      flight_iata: `KD${1000 + offset + i}`, dep_iata: "ICN", arr_iata: "NRT", arr_time: "2026-12-22 16:05",
+    }));
+    return Response.json({ request: { has_more: offset === 0 }, response: rows });
+  };
+  const board = await fetchAirLabsArrivals(airlabsEnv, "NRT");
+  assert.equal(board.status, 200);
+  assert.equal(board.arrivals.length, 51);
+  assert.equal(board.arrivals[50].number, "KD1050");
+  assert.equal(board.arrivals[0].arrival.scheduledTime.local, "2026-12-22T16:05");
+  assert.equal(board.arrivals[0]._arrival_provider, "AirLabs");
+  assert.equal(board.arrivals[0].aircraft.reg, "");
+  assert.equal(board.partial, false);
+  assert.deepEqual(offsets, [0, 50]);
+  assert.equal((await fetchAirLabsArrivals(airlabsEnv, "NRT")).arrivals.length, 51);
+  assert.equal(offsets.length, 2);
+  assert.equal((await fetchAirLabsArrivals(airlabsEnv, "KIX")).status, 429);
+  for (let i = 3; i < 20; i++) assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, true);
+  assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, false);
+  assert.equal((await fetchAirLabsArrivals(airlabsEnv, "HND")).status, 429);
+  assert.equal(offsets.length, 3);
+  const current = await handleAdminRequest(new Request(root + "/admin/api/status", {
+    headers: { Authorization: "Bearer " + token },
+  }), airlabsEnv, "/admin/api/status", "test");
+  const state = await current.json();
+  assert.equal(state.airlabs_configured, true);
+  assert.equal(state.airlabs_budget.used, 20);
+  assert.equal(state.worker.providers.find(item => item.name === "AirLabs 到着予定").limited, 1);
+  assert.equal(state.worker.providers.find(item => item.name === "AirLabs 到着予定").cache_hits, 1);
+  assert.doesNotMatch(JSON.stringify([...records]), /mock-airlabs-key/);
+} finally {
+  globalThis.fetch = originalFetch;
+}
+console.log("Admin dashboard authentication, telemetry, airport cache and AirLabs fallback tests passed.");

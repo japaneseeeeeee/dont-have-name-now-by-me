@@ -27,7 +27,7 @@ h1{font-size:27px;letter-spacing:-.02em;margin:0 0 8px}.subtitle{color:var(--mut
 <div class="title-row"><div><h1>システムの稼働状況</h1><p class="subtitle">通知処理・API使用量・監視ルールの状態 ／ 計測導入後の実測</p></div><div class="pill" id="health"><span class="dot"></span><span>確認中</span></div></div>
 <div id="notice" class="notice" hidden></div>
 <section class="cards">
-<div class="card"><div class="kpi-label">自動監視 到着予定API <span id="budget-dot" class="dot neutral"></span></div><div id="budget" class="number">—</div><div class="meter"><span id="budget-bar" style="width:0%"></span></div><div id="budget-detail" class="caption">今日の自動照会</div></div>
+<div class="card"><div class="kpi-label">AeroDataBox 自動到着予定 <span id="budget-dot" class="dot neutral"></span></div><div id="budget" class="number">—</div><div class="meter"><span id="budget-bar" style="width:0%"></span></div><div id="budget-detail" class="caption">今日の自動照会</div></div>
 <div class="card"><div class="kpi-label">本日のAPIリクエスト</div><div id="requests" class="number">—</div><div id="requests-detail" class="caption">Mac・Worker・Actions の計測値</div></div>
 <div class="card"><div class="kpi-label">本日の航空機通知</div><div id="sent" class="number">—</div><div id="sent-detail" class="caption">送信成功・失敗・未処理</div></div>
 <div class="card"><div class="kpi-label">サーバー登録機・個人ルール</div><div id="watchlist" class="number">—</div><div id="watchlist-detail" class="caption">サーバー登録機数</div></div>
@@ -53,18 +53,18 @@ function sum(list,field){return (list||[]).reduce((n,row)=>n+Number(row[field]||
 function rowList(id,rows,columns){const table=$(id);table.replaceChildren();if(!rows.length){const tr=el('tr'),td=el('td','該当データなし','empty');td.colSpan=columns.length;tr.append(td);table.append(tr);return}
 for(const item of rows){const tr=el('tr');for(const column of columns){const value=column(item),cell=el('td');if(Array.isArray(value)){cell.textContent=value[0];if(value[1])cell.append(el('small',value[1]))}else cell.textContent=value;tr.append(cell)}table.append(tr)}}
 function statusGroup(id,rows){const box=$(id);box.replaceChildren();if(!rows.length){box.append(el('div','確認データなし','empty'));return}for(const row of rows){const line=el('div',undefined,'status-row'),left=el('div');left.append(el('b',row[0]),el('small',row[1]));const right=el('div',row[2],'status-value '+row[3]);line.append(left,right);box.append(line)}}
-const statusLabels={sent:'通知済み',send_failed:'送信失敗',notified:'通知済みの便',confirming:'再確認中',schedule_limit:'到着予定API上限',schedule_failed:'予定データ取得失敗',airport_unconfirmed:'近接空港を確認中',route_unknown:'行き先未確認',other_destination:'目的空港以外',no_aircraft:'対象機なし',data_failed:'位置データ取得失敗',stale:'確認が遅延'};
+const statusLabels={sent:'通知済み',send_failed:'送信失敗',notified:'通知済みの便',confirming:'再確認中',schedule_limit:'到着予定API上限',airlabs:'AirLabsで確認中',schedule_failed:'予定データ取得失敗',airport_unconfirmed:'近接空港を確認中',route_unknown:'行き先未確認',other_destination:'目的空港以外',no_aircraft:'対象機なし',data_failed:'位置データ取得失敗',stale:'確認が遅延'};
 function render(data){
  const m=data.mac||{},w=data.worker||{},aData=data.actions||{},mp=m.providers||[],wp=w.providers||[],ap=aData.providers||[],ev=m.events||{},last=m.last_events||{},b=m.arrival_budget||{};
  const stale=age(m.generated_at)>360,monitorStale=age(last.monitor_ok)>300,heartbeatStale=age(m.heartbeat)>180;
  const failed=mp.filter(x=>age(x.last_at)<600&&x.last_status&&(Number(x.last_status)>=500||[401,403,429].includes(Number(x.last_status))||x.last_status==='通信失敗')).length;
  const health=stale||monitorStale||heartbeatStale?'データ更新を確認':(failed?'一部APIに障害':'監視稼働中');
  $('health').replaceChildren(el('span',undefined,'dot '+(stale||monitorStale||heartbeatStale?'bad':failed?'warn':'good')),el('span',health));
- const issues=[];if(stale)issues.push('Macの最新データを受信できていません');if(monitorStale)issues.push('通常監視の成功記録を確認してください');if(heartbeatStale)issues.push('Botの生存確認が遅れています');if(Number(b.used)>=Number(b.limit||4))issues.push('自動の到着予定APIは本日の利用上限です');if(failed)issues.push('直近に応答エラーのあったデータ取得先があります');
+ const issues=[];if(stale)issues.push('Macの最新データを受信できていません');if(monitorStale)issues.push('通常監視の成功記録を確認してください');if(heartbeatStale)issues.push('Botの生存確認が遅れています');if(Number(b.used)>=Number(b.limit||4))issues.push('AeroDataBox は本日の自動利用上限です'+(data.airlabs_configured?'（AirLabsで補完）':''));if(failed)issues.push('直近に応答エラーのあったデータ取得先があります');
  $('notice').hidden=!issues.length;$('notice').textContent=issues.join(' ／ ');
  set('header-time','更新 '+clock(data.server_time/1000));set('budget',b.limit!==undefined?num(b.used)+' / '+num(b.limit):'—');
  $('budget-bar').style.width=Math.min(100,100*Number(b.used||0)/(Number(b.limit)||4))+'%';$('budget-bar').style.background=Number(b.used)>=Number(b.limit||4)?'var(--orange)':'var(--blue)';$('budget-dot').className='dot '+(Number(b.used)>=Number(b.limit||4)?'warn':'good');
- set('budget-detail',b.date?'自動照会・'+b.date+' JST':'自動照会の集計待ち');
+ const ab=data.airlabs_budget||{};set('budget-detail',(b.date?'自動照会・'+b.date+' JST':'自動照会の集計待ち')+' ／ AirLabs '+(data.airlabs_configured?num(ab.used)+'/'+num(ab.limit):'未設定'));
  set('requests',num(sum(mp,'attempts')+sum(wp,'attempts')+sum(ap,'attempts')));set('requests-detail','Mac '+num(sum(mp,'attempts'))+' / Worker '+num(sum(wp,'attempts'))+' / Actions '+num(sum(ap,'attempts')));
  const sent=Number(ev.server_notification_sent||0)+Number(ev.personal_notification_sent||0)+Number(ev.destination_notification_sent||0)+Number(ev.equipment_notification_sent||0);
  const fail=Number(ev.server_notification_failed||0)+Number(ev.personal_notification_failed||0)+Number(ev.destination_notification_failed||0)+Number(ev.equipment_notification_failed||0);
@@ -86,7 +86,7 @@ function render(data){
  set('api-total',num(providers.length)+'項目');rowList('apis',providers,[x=>x.name,x=>x.source,x=>num(x.attempts),x=>num(x.month_attempts),x=>num(x.success),x=>num(x.errors),x=>num(x.limited),x=>x.source==='Worker'?num(x.cache_hits):'—',x=>[(x.last_status==='429'?'⚠ 利用制限 429':x.last_status==='401'||x.last_status==='403'?'⚠ 認証・制限 '+x.last_status:x.last_status||'—'),ageText(x.last_at)]]);
  const a=(m.arrivals||[]).filter(x=>age(x.observed_at)<900||x.status==='到着確認');set('arrival-count',num(a.length)+'便');rowList('arrivals',a,[x=>[x.flight,x.registration],x=>x.airport,x=>[hhmm(x.eta_at),x.distance_km===null?'—':num(x.distance_km)+' km'],x=>x.status]);
  statusGroup('checks',[...Object.entries(m.destination_checks||{}).map(([key,n])=>[statusLabels[key]||key,'行き先',num(n)+'件',/failed|limit|stale|unknown/.test(key)?'warn':'neutral']),...Object.entries(m.equipment_checks||{}).map(([key,n])=>[({...statusLabels,type_mismatch:'機種不一致',disabled:'休止中',expired:'期限終了',waiting:'確認待ち'})[key]||key,'便名×機種',num(n)+'件',/failed|limit|stale/.test(key)?'warn':'neutral'])]);
- rowList('snapshots',m.arrival_snapshots||[],[x=>x.airport,x=>clock(x.fetched_at),x=>num(x.rows),x=>age(x.fetched_at)<3600?'新しい':age(x.fetched_at)<36000?'保存済み':'期限切れ']);
+ rowList('snapshots',m.arrival_snapshots||[],[x=>[x.airport,x.source||'AeroDataBox'],x=>clock(x.fetched_at),x=>num(x.rows),x=>(age(x.fetched_at)<3600?'新しい':age(x.fetched_at)<36000?'保存済み':'期限切れ')+(x.partial?'（一部）':'')]);
 }
 const fragment=new URLSearchParams(location.hash.slice(1)),access=fragment.get('access');if(access){sessionStorage.setItem('aircraft-admin-session',access);history.replaceState(null,'',location.pathname);}
 let token=sessionStorage.getItem('aircraft-admin-session'), timer;

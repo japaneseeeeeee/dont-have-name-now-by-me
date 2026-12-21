@@ -93,8 +93,25 @@ def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airpo
     live_flight = _flight_identity(callsign, iata_to_icao)
     live_reg, live_hex = _compact(aircraft.get("r")), _compact(aircraft.get("hex"))
     destination_codes = airport_codes(airport)
+    # 機体番号を持つAeroDataBoxの同じ運航を弱いAirLabsデータで上書きしない。
+    expected_time = now + eta_minutes * 60
+    primary_evidence = False
+    for row in arrivals:
+        if not isinstance(row, dict) or row.get("_arrival_provider") == "AirLabs":
+            continue
+        movement = row.get("arrival")
+        if not isinstance(movement, dict):
+            continue
+        identities = {_flight_identity(row.get("number"), iata_to_icao),
+                      _flight_identity(row.get("callSign") or row.get("callsign"), iata_to_icao)}
+        eta = _arrival_time(movement, airport.get("country"))
+        if live_flight and live_flight in identities and eta is not None and abs(eta - expected_time) <= 2 * 3600:
+            primary_evidence = True
+            break
     matches = {}
     for row in arrivals:
+        if primary_evidence and isinstance(row, dict) and row.get("_arrival_provider") == "AirLabs":
+            continue
         if not isinstance(row, dict):
             continue
         status = _compact(row.get("status"))
@@ -151,6 +168,7 @@ def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airpo
             "destination": airport,
             "flight_iata": flight,
             "arrivals_source": True,
+            "arrival_provider": row.get("_arrival_provider") or "AeroDataBox",
             "scheduled_arrival": eta,
             "planned_arrival": _arrival_time(arrival, airport.get("country"), ("scheduledTime",)),
             "matched_flight_and_aircraft": same_flight and same_aircraft,

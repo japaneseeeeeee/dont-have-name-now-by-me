@@ -262,9 +262,10 @@ def build_admin_snapshot(directory, checks=None, arrivals=None, now=None, equipm
         "history_entries": sum(len(items) for items in history.values() if isinstance(items, list)),
         "arrival_budget": {"used": int(budget.get("count") or 0) if budget.get("date") == today else 0,
                            "limit": 4, "date": today},
-        "arrival_snapshots": [{"airport": code, "fetched_at": item.get("fetched_at"), "rows": len(item.get("rows") or [])}
-                              for code, item in (destination.get("arrival_snapshots") or {}).items()
-                              if isinstance(item, dict)],
+        "arrival_snapshots": [{"airport": code, "source": provider, "fetched_at": item.get("fetched_at"),
+                               "rows": len(item.get("rows") or []), "partial": bool(item.get("partial"))}
+                              for source, provider in (("arrival_snapshots", "AeroDataBox"), ("airlabs_arrival_snapshots", "AirLabs"))
+                              for code, item in (destination.get(source) or {}).items() if isinstance(item, dict)],
         "arrivals": list(arrivals or [])[:50],
         "latest_sync": read_state(directory, "watchlist_fetch_health.json", {}),
     })
