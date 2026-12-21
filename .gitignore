@@ -46,3 +46,6 @@ watchlist_backups/
 
 actions-runner-new/
 worker/
+
+# Local operational telemetry
+system_metrics.sqlite3*

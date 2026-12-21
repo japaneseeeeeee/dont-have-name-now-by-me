@@ -1,4 +1,7 @@
 import BUNDLED_WATCHLIST from "./watchlist.json";
+import { adminLink, handleAdminRequest, AdminStatusStore, trackedWorkerFetch, recordWorkerRequest,
+  cachedAirportResponse, saveAirportResponse, cachedArrivalBoard } from "./admin_store.mjs";
+export { AdminStatusStore };
 
 /**
  * aircraft-alert — Discord スラッシュコマンドの受け口(Cloudflare Workers、依存ライブラリなし)
@@ -23,7 +26,7 @@ const UA = "aircraft-alert-worker/1.0";
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-21-destination-arrival-recovery-v22";
+const WORKER_BUILD = "2026-12-21-admin-dashboard-v23";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -73,6 +76,9 @@ const IATA_TO_ICAO = {
 export default {
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
+    if (path === "/admin" || path.startsWith("/admin/") || path === "/internal/admin-snapshot") {
+      return handleAdminRequest(request, env, path, WORKER_BUILD);
+    }
     if (path.startsWith(DESTINATION_ARRIVALS_PREFIX)) {
       return handleDestinationArrivals(request, env, path);
     }
@@ -374,7 +380,7 @@ function aircraftRequestButton(action, requesterId, icao24, registration) {
 async function discordBotRequest(env, path, init = {}) {
   const token = String(env.DISCORD_BOT_TOKEN || "").trim();
   if (!token) throw new Error("DISCORD_BOT_TOKEN is not configured in Worker");
-  const response = await fetch(`${DISCORD_API}${path}`, {
+  const response = await trackedWorkerFetch(env, "Discord API", `${DISCORD_API}${path}`, {
     ...init,
     headers: {
       authorization: `Bot ${token}`,
@@ -1113,7 +1119,7 @@ function adminPanel() {
           { value: "list", label: "登録機を見る", description: "watchlistを表示", emoji: { name: "📋" } },
           { value: "special-list", label: "SPECIAL機を見る", description: "現在SPECIALの機体を表示", emoji: { name: "🔎" } },
           { value: "watchlist-status", label: "watchlist同期", description: "GitHub版とMac版の同期状態を確認", emoji: { name: "🔄" } },
-          { value: "status", label: "Botの稼働を確認", description: "主要機能の状態を表示", emoji: { name: "🟢" } },
+          { value: "status", label: "管理サイトを開く", description: "API使用量・障害・通知状況を確認", emoji: { name: "🟢" } },
           { value: "help", label: "管理機能の説明", description: "各操作の説明を表示", emoji: { name: "📖" } },
         ] },
       ] },
@@ -1146,7 +1152,7 @@ function adminModal(action) {
   return definition ? { custom_id: `admin_modal|${action}`, title: definition.title, components: definition.rows } : null;
 }
 
-function handleAdminButton(interaction, env, ctx) {
+async function handleAdminButton(interaction, env, ctx) {
   if (!isAdministrator(interaction)) {
     return json({ type: 4, data: { flags: 64, content: "⛔ 管理者だけが使用できます。" } });
   }
@@ -1163,7 +1169,7 @@ function handleAdminButton(interaction, env, ctx) {
       "📋 **登録機を見る**：watchlistを表示します。\n" +
       "🔎 **SPECIAL機を見る**：現在SPECIALの機体を表示します。\n" +
       "🔄 **watchlist同期**：GitHub版とMac版の件数・同期時刻・バックアップ状態を管理者DMへ送ります。\n" +
-      "🟢 **Botの稼働を確認**：主要機能の状態を表示します。\n" +
+      "🟢 **管理サイトを開く**：API使用量と実際の稼働状況を表示します。\n" +
       "📖 **ボタンの説明**：この案内を表示します。"
     } });
   }
@@ -1179,7 +1185,12 @@ function handleAdminButton(interaction, env, ctx) {
     } });
   }
   if (action === "status") {
-    return json({ type: 4, data: { flags: 64, content: "🟢 **Bot稼働状況**\nDiscord受付: 正常\nGitHub連携: 設定済み\nADS-B検索: 有効\n\n詳細な障害が発生した場合は処理結果にエラーが表示されます。" } });
+    const url = await adminLink(env);
+    if (!url) return json({ type: 4, data: { flags: 64, content: "⚠️ 管理サイトの認証設定を確認してください。" } });
+    return json({ type: 4, data: { flags: 64,
+      content: "📊 **航空機通知Bot 管理ダッシュボード**\n現在の監視状態、API使用量、通知状況を確認できます。リンクは1時間有効です。",
+      components: [{ type: 1, components: [{ type: 2, style: 5, label: "管理サイトを開く", url }] }],
+    } });
   }
   if (action === "list" || action === "special-list") {
     const synthetic = { ...interaction, data: { name: action, options: [] } };
@@ -2150,7 +2161,14 @@ function airportFidsQuery(direction) {
 }
 
 async function fetchAirportFids(endpoint, query, env) {
-  return fetch(`${endpoint}?${query}`, {
+  const { key, cached } = await cachedAirportResponse(env, endpoint, query);
+  if (cached) {
+    await recordWorkerRequest(env, "AeroDataBox 到着・出発予定", "cache");
+    return new Response(cached.status === 204 ? null : JSON.stringify(cached.payload), {
+      status: cached.status, headers: { "Content-Type": "application/json", "X-Aircraft-Cache": "hit" },
+    });
+  }
+  const response = await trackedWorkerFetch(env, "AeroDataBox 到着・出発予定", `${endpoint}?${query}`, {
     headers: {
       "x-rapidapi-key": env.AERODATABOX_RAPIDAPI_KEY,
       "x-rapidapi-host": "aerodatabox.p.rapidapi.com",
@@ -2158,6 +2176,13 @@ async function fetchAirportFids(endpoint, query, env) {
     },
     signal: AbortSignal.timeout(8000),
   });
+  if (key && response.ok) {
+    try {
+      const payload = response.status === 204 ? { arrivals: [], departures: [] } : await response.clone().json();
+      await saveAirportResponse(env, { key, endpoint, query, status: response.status, payload });
+    } catch (error) { console.warn("Airport cache:", error?.name); }
+  }
+  return response;
 }
 
 async function handleDestinationArrivals(request, env, path) {
@@ -2179,6 +2204,12 @@ async function handleDestinationArrivals(request, env, path) {
   const signatureBytes = Uint8Array.from(signature.match(/../g), (byte) => parseInt(byte, 16));
   if (!(await crypto.subtle.verify("HMAC", key, signatureBytes, message))) {
     return new Response(null, { status: 401, headers: noStore });
+  }
+  if (new URL(request.url).searchParams.get("cache") === "only") {
+    const cached = await cachedArrivalBoard(env, airport);
+    if (!cached) return new Response(null, { status: 404, headers: noStore });
+    return Response.json({ arrivals: cached.arrivals, fetched_at: cached.captured_at / 1000,
+      offset: cached.offset, duration: cached.duration }, { headers: noStore });
   }
   if (!env.AERODATABOX_RAPIDAPI_KEY) return new Response(null, { status: 503, headers: noStore });
   const query = airportFidsQuery("Arrival");
@@ -2344,7 +2375,7 @@ function branchOf(env) {
 
 function gh(env, path, init = {}) {
   const repo = String(env.GITHUB_REPO || DEFAULT_GITHUB_REPO).trim();
-  return fetch(`https://api.github.com/repos/${repo}${path}`, {
+  return trackedWorkerFetch(env, "GitHub", `https://api.github.com/repos/${repo}${path}`, {
     ...init,
     headers: {
       authorization: `Bearer ${env.GITHUB_TOKEN}`,
@@ -2591,12 +2622,16 @@ function effectivePriority(value, now = Date.now() / 1000) {
 // ============ 機体情報の検索 ============
 
 // Discordの応答期限内に必ず返すため、外部APIの待機時間は短くする。
-async function fetchJson(url, timeoutMs = 4000, extraHeaders = {}) {
+async function fetchJson(url, timeoutMs = 4000, extraHeaders = {}, env = null) {
   try {
-    const r = await fetch(url, {
+    const init = {
       headers: { "user-agent": UA, ...extraHeaders },
       signal: AbortSignal.timeout(timeoutMs),
-    });
+    };
+    const host = new URL(url).hostname;
+    const service = host.includes("aerodatabox") ? "AeroDataBox 機体情報" :
+      host.includes("hexdb") ? "HexDB" : host.includes("adsbdb") ? "ADSBDB" : host;
+    const r = env ? await trackedWorkerFetch(env, service, url, init) : await fetch(url, init);
     if (!r.ok) {
       console.error("fetchJson HTTP error:", r.status, url);
       return null;
@@ -2640,7 +2675,7 @@ function aeroDataBoxIcao24(data) {
 async function lookupIcao24(registration, env = {}) {
   for (const candidate of registrationLookupCandidates(registration)) {
     try {
-      const r = await fetch(`https://hexdb.io/reg-hex?reg=${encodeURIComponent(candidate)}`, {
+      const r = await trackedWorkerFetch(env, "HexDB", `https://hexdb.io/reg-hex?reg=${encodeURIComponent(candidate)}`, {
         headers: { "user-agent": UA },
         signal: AbortSignal.timeout(4000),
       });
@@ -2660,6 +2695,7 @@ async function lookupIcao24(registration, env = {}) {
           "x-rapidapi-key": env.AERODATABOX_RAPIDAPI_KEY,
           "x-rapidapi-host": "aerodatabox.p.rapidapi.com",
         },
+        env,
       );
       const icao24 = aeroDataBoxIcao24(data);
       if (icao24) return icao24;
@@ -2680,8 +2716,8 @@ async function lookupAircraftDetails(icao24, env = {}) {
   // HexDBは機種と所有者には強いが、登録国を返さない機体が多い。
   // ADSBDBも並行して参照し、片方にしかない項目を補完する。
   const [hexData, adsbData] = await Promise.all([
-    fetchJson(`https://hexdb.io/api/v1/aircraft/${icao24}`, 1800),
-    fetchJson(`https://api.adsbdb.com/v0/aircraft/${icao24}`, 1800),
+    fetchJson(`https://hexdb.io/api/v1/aircraft/${icao24}`, 1800, {}, env),
+    fetchJson(`https://api.adsbdb.com/v0/aircraft/${icao24}`, 1800, {}, env),
   ]);
   const data = hexData || {};
   const adsb = adsbData?.response?.aircraft || {};
@@ -2724,6 +2760,7 @@ async function lookupAircraftDetails(icao24, env = {}) {
         "x-rapidapi-key": env.AERODATABOX_RAPIDAPI_KEY,
         "x-rapidapi-host": "aerodatabox.p.rapidapi.com",
       },
+      env,
     ) || {};
     manufactureYear = firstYear(
       aero.year,

@@ -46,6 +46,7 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 import requests
+from system_metrics import tracked_get, record_event, build_admin_snapshot
 from discord import app_commands
 from discord.ext import commands, tasks
 
@@ -194,6 +195,7 @@ HTTP_HEADERS = {"User-Agent": "aircraft-alert-bot/1.0"}
 DESTINATION_CALLSIGN_CACHE_SECONDS = 90
 _destination_callsign_evidence_cache = {}
 _destination_rule_checks = {}
+_admin_arrival_rows = []
 _destination_arrivals_cache = {}
 _destination_arrivals_status = {}
 DESTINATION_ARRIVAL_DAILY_LIMIT = 4
@@ -304,7 +306,7 @@ def load_watchlist():
     """GitHub版を優先し、成功時はローカルの障害時用コピーも更新する。"""
     fetch_error = ""
     try:
-        response = requests.get(
+        response = tracked_get(
             SHARED_WATCHLIST_URL,
             headers={"Accept": "application/vnd.github.raw+json", "User-Agent": "aircraft-alert-bot/1.0"},
             timeout=8,
@@ -345,7 +347,7 @@ def save_watchlist(data, source="local_update"):
 def load_shared_watchlist_for_quality_check():
     """データ品質確認では、監視処理と同じGitHub上の共通watchlistを正とする。"""
     try:
-        response = requests.get(
+        response = tracked_get(
             SHARED_WATCHLIST_URL,
             headers={"Accept": "application/vnd.github.raw+json", "User-Agent": "aircraft-alert-bot/1.0"},
             timeout=8,
@@ -663,7 +665,7 @@ def lookup_photo_aircraft(registration):
     canonical_reg = registration
     if icao24:
         try:
-            response = requests.get(f"https://hexdb.io/api/v1/aircraft/{icao24}", timeout=5)
+            response = tracked_get(f"https://hexdb.io/api/v1/aircraft/{icao24}", timeout=5)
             if response.status_code == 200:
                 data = response.json()
                 manufacturer = data.get("Manufacturer", "") or ""
@@ -696,7 +698,7 @@ def lookup_photo_aircraft(registration):
 def lookup_icao24(registration: str):
     """登録記号(例: JA08XJ)からicao24を hexdb.io で検索する"""
     try:
-        r = requests.get(
+        r = tracked_get(
             "https://hexdb.io/reg-hex",
             params={"reg": str(registration).strip().upper()},
             timeout=5,
@@ -712,7 +714,7 @@ def lookup_icao24(registration: str):
 def lookup_aircraft_type(icao24: str):
     """icao24から機種情報を hexdb.io で検索する"""
     try:
-        r = requests.get(f"https://hexdb.io/api/v1/aircraft/{icao24}", timeout=5)
+        r = tracked_get(f"https://hexdb.io/api/v1/aircraft/{icao24}", timeout=5)
         if r.status_code == 200:
             data = r.json()
             manufacturer = data.get("Manufacturer", "") or ""
@@ -757,7 +759,7 @@ def _download_tar1090_db() -> bool:
     """tar1090-db を取得して置き換える。失敗しても既存ファイルは残す。"""
     tmp_path = TAR1090_DB_PATH + ".tmp"
     try:
-        with requests.get(TAR1090_DB_URL, timeout=60, stream=True) as r:
+        with tracked_get(TAR1090_DB_URL, timeout=60, stream=True) as r:
             r.raise_for_status()
             with open(tmp_path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=1 << 16):
@@ -866,7 +868,7 @@ def fetch_route(callsign):
     if not callsign:
         return None
     try:
-        r = requests.get(
+        r = tracked_get(
             f"https://api.adsbdb.com/v0/callsign/{callsign}",
             timeout=5, headers=HTTP_HEADERS,
         )
@@ -913,7 +915,7 @@ def adsb_fi_request(path):
             raise requests.RequestException("adsb.fiの利用制限解除待ち")
         time.sleep(max(0, delay))
         _adsb_fi_next_request = time.monotonic() + 1.1
-        response = requests.get(ADSB_FI_BASE + path, timeout=ADSB_TIMEOUT, headers=HTTP_HEADERS)
+        response = tracked_get(ADSB_FI_BASE + path, timeout=ADSB_TIMEOUT, headers=HTTP_HEADERS)
         if response.status_code == 429:
             _adsb_fi_next_request = time.monotonic() + 60
         return response
@@ -935,7 +937,7 @@ def adsb_lookup(kind: str, value: str):
             pass
     for base in ADSB_API_BASES:
         try:
-            r = requests.get(
+            r = tracked_get(
                 f"{base}/v2/{kind}/{value}", timeout=ADSB_TIMEOUT, headers=adsb_request_headers(base)
             )
             if r.status_code == 404:
@@ -966,7 +968,7 @@ def fetch_destination_callsign_evidence(icao24: str):
     evidence = {}
     for base in ADSB_API_BASES:
         try:
-            response = requests.get(
+            response = tracked_get(
                 f"{base}/v2/hex/{key}", timeout=ADSB_TIMEOUT, headers=adsb_request_headers(base),
             )
             if response.status_code != 200:
@@ -2796,14 +2798,18 @@ async def personal_special_dispatch():
                     event.get("target_region"),
                 ),
             )
+            record_event("personal_notification_sent")
             await asyncio.to_thread(finish_personal_special_event, event)
         except discord.Forbidden:
+            record_event("personal_notification_failed")
             logger.warning("個人SPECIALのDMを送信できません: user=%s", event.get("user_id"))
             await asyncio.to_thread(finish_personal_special_event, event, retry_delay=1800)
         except (KeyError, TypeError, ValueError) as exc:
+            record_event("personal_notification_failed")
             logger.error("個人SPECIALのDM送信に失敗しました: %s", exc)
             await asyncio.to_thread(finish_personal_special_event, event)
         except Exception as exc:
+            record_event("personal_notification_failed")
             logger.warning("個人SPECIALのDM送信に失敗しました。再試行します: %s", type(exc).__name__)
             delay = min(1800, 30 * 2 ** min(int(event.get("retry_count") or 0), 6))
             await asyncio.to_thread(finish_personal_special_event, event, retry_delay=delay)
@@ -2938,13 +2944,16 @@ async def _equipment_alert_dispatch_once():
                         continue
                     await channel.send(embed=embed, nonce=nonce)
                 notified[event_key] = now
+                record_event("equipment_notification_sent")
                 changed = True
                 latest = load_locked_json(EQUIPMENT_ALERTS_PATH, empty_store())
                 latest.setdefault("notified", {})[event_key] = now
                 save_locked_json(EQUIPMENT_ALERTS_PATH, latest)
             except discord.Forbidden:
+                record_event("equipment_notification_failed")
                 logger.warning("機材通知を送信できません: rule=%s", rule.get("id"))
             except (discord.HTTPException, KeyError, TypeError, ValueError) as exc:
+                record_event("equipment_notification_failed")
                 logger.error("機材通知の送信に失敗しました: rule=%s %s", rule.get("id"), exc)
 
     cutoff = now - 8 * 86400
@@ -2963,11 +2972,14 @@ async def equipment_alert_dispatch():
     """外部APIの一時障害が起きても、次の周期で機材通知を再開する。"""
     try:
         await _equipment_alert_dispatch_once()
+        record_event("equipment_scan_ok")
     except asyncio.CancelledError:
         raise
     except AdsbUnavailableError as exc:
+        record_event("equipment_scan_failed")
         logger.warning("機材通知用ADS-Bを利用できません。次回再試行します: %s", exc)
     except Exception:
+        record_event("equipment_scan_failed")
         logger.exception("機材通知の定期処理に失敗しました。次回再試行します")
 
 
@@ -3397,7 +3409,7 @@ async def find_fleet_destination_candidates(rules_by_type, area_cache, lookup_ch
 
 def load_destination_airports():
     """公開空港データをIATA・ICAOの両方で引けるようにする。"""
-    response = requests.get(DESTINATION_AIRPORT_DATA_URL, timeout=15, headers=HTTP_HEADERS)
+    response = tracked_get(DESTINATION_AIRPORT_DATA_URL, timeout=15, headers=HTTP_HEADERS)
     response.raise_for_status()
     index, ambiguous = {}, set()
     for row in csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))):
@@ -3457,7 +3469,7 @@ def fetch_destination_arrivals(airport_code):
     path = DESTINATION_ARRIVALS_PREFIX + airport_code.lower()
     signed = f"aircraft-alert:arrivals:v1\n{path}\n{stamp}".encode()
     signature = hmac.digest(TOKEN.encode(), signed, "sha256").hex()
-    response = requests.get(
+    response = tracked_get(
         "https://aircraft-alert.rwy-jp.workers.dev" + path,
         headers={"X-Arrival-Time": stamp, "X-Arrival-Signature": signature},
         timeout=12, allow_redirects=False,
@@ -3467,6 +3479,24 @@ def fetch_destination_arrivals(airport_code):
     if not isinstance(payload, dict) or not isinstance(payload.get("arrivals"), list):
         raise ValueError("invalid arrival schedule")
     return payload["arrivals"]
+
+
+def fetch_cached_destination_arrivals(airport_code):
+    """発着予定コマンドで取得済みのデータを、追加の航空API照会なしで再利用する。"""
+    stamp = str(int(time.time()))
+    path = DESTINATION_ARRIVALS_PREFIX + airport_code.lower()
+    signed = f"aircraft-alert:arrivals:v1\n{path}\n{stamp}".encode()
+    signature = hmac.digest(TOKEN.encode(), signed, "sha256").hex()
+    response = tracked_get(
+        "https://aircraft-alert.rwy-jp.workers.dev" + path + "?cache=only",
+        headers={"X-Arrival-Time": stamp, "X-Arrival-Signature": signature},
+        timeout=8, allow_redirects=False,
+    )
+    if response.status_code in (404, 503):
+        return None
+    response.raise_for_status()
+    payload = response.json()
+    return payload if isinstance(payload, dict) and isinstance(payload.get("arrivals"), list) else None
 
 
 async def get_destination_arrivals(airport, now):
@@ -3497,6 +3527,20 @@ async def get_destination_arrivals(airport, now):
     count = budget.get("count", 0) if budget.get("date") == today_jst else 0
     if count >= DESTINATION_ARRIVAL_DAILY_LIMIT:
         _destination_arrivals_status[code] = "schedule_limit"
+        if os.environ.get("AIRCRAFT_METRICS_DISABLED") != "1":
+            try:
+                cached = await asyncio.to_thread(fetch_cached_destination_arrivals, airport.get("iata_code") or code)
+                if cached and float(cached.get("fetched_at") or 0) > captured:
+                    stored_rows = cached["arrivals"]
+                    latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
+                    latest.setdefault("arrival_snapshots", {})[code] = {
+                        "fetched_at": float(cached["fetched_at"]), "rows": stored_rows,
+                    }
+                    save_locked_json(DESTINATION_ALERTS_PATH, latest)
+                    record_event("arrival_cache_reused")
+            except (requests.RequestException, ValueError, TypeError, KeyError):
+                pass
+            _destination_arrivals_cache[code] = (now + 15 * 60, stored_rows)
         return stored_rows
     latest.pop("narita_arrival_budget", None)
     latest["destination_arrival_budget"] = {"date": today_jst, "count": count + 1}
@@ -3526,6 +3570,8 @@ async def find_scheduled_fleet_candidates(rules, candidates, lookup_checks, now)
     pending = [rule for rule in rules if rule.get("airline")]
     if not pending:
         return
+    offset = int(now // 120) % len(pending)
+    pending = pending[offset:] + pending[:offset]
     store = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
     snapshots = store.get("arrival_snapshots") or {}
     today = datetime.fromtimestamp(now, timezone(timedelta(hours=9))).date().isoformat()
@@ -3553,6 +3599,9 @@ async def find_scheduled_fleet_candidates(rules, candidates, lookup_checks, now)
         if not airport:
             continue
         rows = queried.get(airport.get("icao_code") or airport["iata_code"], [])
+        if rows:
+            offset = int(now // 120) % len(rows)
+            rows = rows[offset:] + rows[:offset]
         for row in rows:
             if not isinstance(row, dict) or str(row.get("status") or "").lower() not in {"departed", "enroute", "approaching", "expected"}:
                 continue
@@ -3651,13 +3700,14 @@ async def verify_destination_arrival(aircraft, callsign, rules, normal_route, no
 
 
 async def _destination_alert_dispatch_once():
-    global _destination_rule_checks
+    global _destination_rule_checks, _admin_arrival_rows
     if not bot.is_ready() or bot.is_closed():
         return
     store = await asyncio.to_thread(load_locked_json, DESTINATION_ALERTS_PATH, empty_destination_store())
     rules = store.get("rules") or []
     if not rules:
         _destination_rule_checks = {}
+        _admin_arrival_rows = []
         return
     personal_settings = await asyncio.to_thread(load_locked_json, PERSONAL_SPECIALS_PATH, {})
     rules_by_icao = {}
@@ -3717,6 +3767,7 @@ async def _destination_alert_dispatch_once():
     pending = store.setdefault("pending", {})
     operations = store.setdefault("flight_operations", {})
     changed, route_cache, seen_candidates = False, {}, set()
+    arrival_rows = []
     for icao24, (aircraft, aircraft_rules) in candidates.items():
         if not valid_live_aircraft(aircraft, time.time(), historical_arrival=True):
             for rule in aircraft_rules:
@@ -3771,6 +3822,17 @@ async def _destination_alert_dispatch_once():
 
         aircraft = dict(aircraft)
         aircraft["flight"] = callsign
+        eta = _destination_eta_minutes(aircraft, route)
+        distance = _destination_distance_km(aircraft, route)
+        arrival_rows.append({
+            "registration": str(aircraft.get("r") or icao24)[:20],
+            "flight": str(route.get("flight_iata") or callsign)[:20],
+            "airport": str(route.get("destination", {}).get("iata_code") or matching_rules[0]["destination"])[:4],
+            "eta_at": now + eta * 60 if eta is not None else None,
+            "distance_km": round(distance) if distance is not None else None,
+            "observed_at": aircraft.get("_position_observed_at", now),
+            "status": "到着確認" if route.get("confirmed_arrival") else "到着予定照合済み" if route.get("arrivals_source") else "経路から推定",
+        })
         for rule in matching_rules:
             outcome = outcomes[rule["id"]]
             legacy_fingerprint = event_fingerprint(rule, aircraft, route)
@@ -3817,6 +3879,7 @@ async def _destination_alert_dispatch_once():
                         continue
                     await channel.send(embed=build_destination_alert_embed(rule, aircraft, route), nonce=fingerprint)
                 notified[fingerprint], changed = now, True
+                record_event("destination_notification_sent")
                 outcome.add("sent")
                 pending.pop(confirmation_key, None)
                 latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
@@ -3824,9 +3887,11 @@ async def _destination_alert_dispatch_once():
                 latest.setdefault("pending", {}).pop(confirmation_key, None)
                 save_locked_json(DESTINATION_ALERTS_PATH, latest)
             except discord.Forbidden:
+                record_event("destination_notification_failed")
                 outcome.add("send_failed")
                 logger.warning("早期目的地通知を送信できません: rule=%s", rule.get("id"))
             except (discord.HTTPException, KeyError, TypeError, ValueError) as exc:
+                record_event("destination_notification_failed")
                 outcome.add("send_failed")
                 logger.error("早期目的地通知に失敗しました: rule=%s %s", rule.get("id"), exc)
     cleaned = prune_destination_notified(notified, now)
@@ -3850,6 +3915,7 @@ async def _destination_alert_dispatch_once():
         status = next((state for state in DESTINATION_CHECK_LABELS if state in states), default_state)
         checks[rule_id] = (checked_at, status, coverage)
     _destination_rule_checks = checks
+    _admin_arrival_rows = sorted(arrival_rows, key=lambda row: row["eta_at"] or float("inf"))[:50]
 
 
 @tasks.loop(seconds=120)
@@ -3857,12 +3923,45 @@ async def destination_alert_dispatch():
     """外部APIの一時障害が起きても、次の周期で目的地通知を再開する。"""
     try:
         await _destination_alert_dispatch_once()
+        record_event("destination_scan_ok")
     except asyncio.CancelledError:
         raise
     except AdsbUnavailableError as exc:
+        record_event("destination_scan_failed")
         logger.warning("目的地通知用ADS-Bを利用できません。次回再試行します: %s", exc)
     except Exception:
+        record_event("destination_scan_failed")
         logger.exception("目的地通知の定期処理に失敗しました。次回再試行します")
+
+
+_admin_snapshot_last_error = 0.0
+ADMIN_SNAPSHOT_URL = "https://aircraft-alert.rwy-jp.workers.dev/internal/admin-snapshot"
+
+
+def publish_admin_snapshot(checks, arrivals):
+    payload = build_admin_snapshot(BASE_DIR, checks, arrivals)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    stamp = str(int(time.time()))
+    message = f"aircraft-admin-snapshot:v1\n{stamp}\n{hashlib.sha256(body).hexdigest()}".encode()
+    signature = hmac.new(TOKEN.encode(), message, hashlib.sha256).hexdigest()
+    response = requests.post(ADMIN_SNAPSHOT_URL, data=body, headers={
+        "Content-Type": "application/json", "X-Snapshot-Time": stamp, "X-Snapshot-Signature": signature,
+    }, timeout=10, allow_redirects=False)
+    response.raise_for_status()
+
+
+@tasks.loop(seconds=120)
+async def admin_snapshot_dispatch():
+    global _admin_snapshot_last_error
+    if not bot.is_ready() or bot.is_closed() or not TOKEN:
+        return
+    try:
+        await asyncio.to_thread(publish_admin_snapshot, dict(_destination_rule_checks), list(_admin_arrival_rows))
+    except (requests.RequestException, OSError, ValueError) as exc:
+        now = time.time()
+        if now - _admin_snapshot_last_error >= 1800:
+            _admin_snapshot_last_error = now
+            logger.warning("管理サイトへの稼働データ送信に失敗しました: %s", type(exc).__name__)
 
 
 # ============ イベント ============
@@ -4337,7 +4436,7 @@ def inspect_watchlist_sync(repair=True):
     """Compare GitHub and Mac copies, repairing the Mac copy from GitHub when needed."""
     local = read_json_locked(WATCHLIST_PATH, {})
     try:
-        response = requests.get(
+        response = tracked_get(
             SHARED_WATCHLIST_URL,
             headers={"Accept": "application/vnd.github.raw+json", "User-Agent": "aircraft-alert-bot/1.0"},
             timeout=8,
@@ -4599,6 +4698,8 @@ async def on_ready():
         equipment_alert_dispatch.start()
     if not destination_alert_dispatch.is_running():
         destination_alert_dispatch.start()
+    if not admin_snapshot_dispatch.is_running():
+        admin_snapshot_dispatch.start()
     if not data_quality_check.is_running():
         data_quality_check.start()
     if not lifecycle_review_check.is_running():

@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - worker.js
+      - admin_store.mjs
+      - admin_dashboard.mjs
+      - test_admin_dashboard.mjs
       - wrangler.toml
       - test_worker_commands.mjs
       - test_button_routes.py
@@ -30,6 +33,7 @@ jobs:
       - name: Test Worker commands and Discord button routes
         run: |
           node test_worker_commands.mjs
+          node test_admin_dashboard.mjs
           python3 test_button_routes.py
 
       - name: Deploy Worker

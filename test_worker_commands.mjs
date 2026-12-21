@@ -8,6 +8,7 @@ source = source.replace(
   'import BUNDLED_WATCHLIST from "./watchlist.json";',
   `const BUNDLED_WATCHLIST = ${JSON.stringify(bundledWatchlist)};`,
 );
+source = source.replaceAll('"./admin_store.mjs"', JSON.stringify(new URL("./admin_store.mjs", import.meta.url).href));
 source = source.replace("export default {", "const workerDefault = {");
 source += `\nexport { cmdAdd, cmdRemove, cmdFind, cmdList, cmdInfo, cmdPriority, cmdSpecial,
   cmdSpecialList, cmdNationwide, cmdFlight, cmdAirport, cmdAircraftSearch,
@@ -772,7 +773,7 @@ assert.match(worker.adminPanel().content, /管理画面/);
 assert.match(JSON.stringify(worker.adminPanel().components), /watchlist同期/);
 assert.equal(worker.adminPanel().components.length, 2);
 assert.ok(worker.adminPanel().components.every((row) => row.components[0].type === 3));
-const syncStatusResponse = worker.handleAdminButton({
+const syncStatusResponse = await worker.handleAdminButton({
   member: { permissions: "8", user: { id: "123456789" } },
   data: { custom_id: "admin|select-view", values: ["watchlist-status"] },
 }, {}, {});
@@ -814,7 +815,7 @@ assert.deepEqual(watchlistAirportCommand.data.options, [
   { name: "airport", value: "NRT" },
   { name: "watchlist_only", value: true },
 ]);
-assert.equal(worker.WORKER_BUILD, "2026-12-21-destination-arrival-recovery-v22");
+assert.equal(worker.WORKER_BUILD, "2026-12-21-admin-dashboard-v23");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
 const kansaiIataPath = "/internal/destination-arrivals/kix";

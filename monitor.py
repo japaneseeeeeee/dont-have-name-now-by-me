@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import requests
+from system_metrics import tracked_get, tracked_request, record_event
 
 from equipment_alerts import IATA_TO_ICAO, canonical_callsign, normalize_equipment
 from route_corrections import correct_route
@@ -281,7 +282,7 @@ def request_with_retry(method, url, **kwargs):
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            return requests.request(method, url, **kwargs)
+            return tracked_request(method, url, **kwargs)
         except requests.exceptions.RequestException as exc:
             last_exc = exc
             if attempt < MAX_RETRIES:
@@ -305,7 +306,7 @@ def load_watchlist():
     fetched_shared = False
     fetch_error = ""
     try:
-        response = requests.get(SHARED_WATCHLIST_URL, timeout=REQUEST_TIMEOUT)
+        response = tracked_get(SHARED_WATCHLIST_URL, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         raw = response.json()
         if not isinstance(raw, dict):
@@ -1237,7 +1238,7 @@ def fetch_photo(icao24, now=None):
     url = f"https://api.planespotters.net/pub/photos/hex/{key}"
     for attempt in range(PHOTO_MAX_ATTEMPTS):
         try:
-            response = requests.get(
+            response = tracked_get(
                 url,
                 timeout=PHOTO_TIMEOUT,
                 headers={"User-Agent": PLANESPOTTERS_USER_AGENT},
@@ -1294,7 +1295,7 @@ def fetch_route(callsign):
     if not callsign:
         return None
     try:
-        r = requests.get(
+        r = tracked_get(
             f"https://api.adsbdb.com/v0/callsign/{callsign}",
             timeout=ROUTE_TIMEOUT,
             headers={"User-Agent": "aircraft-alert/1.0"},
@@ -1334,7 +1335,7 @@ def fetch_fallback_callsign(icao24):
         return value
     callsign = ""
     try:
-        response = requests.get(
+        response = tracked_get(
             f"https://api.adsb.lol/v2/hex/{key}",
             timeout=CALLSIGN_TIMEOUT,
             headers={"User-Agent": "aircraft-alert/1.0"},
@@ -1868,11 +1869,13 @@ def notify_discord(icao24, entry, aircraft, webhook_url, region_name, repeat=Fal
             "再通知" if repeat else "初回",
             "あり" if photo else "なし", "あり" if route_verified else "不一致/なし",
         )
+        record_event("server_notification_sent")
         return True
     except requests.exceptions.RequestException as exc:
         logger.error("Discord通知に失敗しました(%s): %s", label, exc)
         status = getattr(getattr(exc, "response", None), "status_code", None)
         queue_system_alert("Discord", "航空機通知の送信に失敗", str(exc), status)
+        record_event("server_notification_failed")
         return False
 
 
@@ -2062,6 +2065,9 @@ def run_monitor():
         (outer_present | nationwide_present) or "なし",
         len(personal_events),
     )
+    record_event("personal_detected", len(personal_events))
+    record_event("position_samples", len(states))
+    return True
 
 
 def main():
@@ -2071,8 +2077,15 @@ def main():
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             logger.warning("別の監視処理が実行中のため、今回の重複実行を省略します")
+            record_event("monitor_overlap")
             return
-        run_monitor()
+        record_event("monitor_started")
+        try:
+            result = run_monitor()
+        except Exception:
+            record_event("monitor_failed")
+            raise
+        record_event("monitor_ok" if result else "monitor_failed")
 
 
 if __name__ == "__main__":
