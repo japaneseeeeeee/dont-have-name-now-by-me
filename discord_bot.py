@@ -3400,10 +3400,10 @@ async def _destination_alert_dispatch_once():
             if (not should_notify_destination(notified, fingerprint, now)
                     or not should_notify_destination(notified, legacy_fingerprint, now)):
                 outcome.add("notified")
-                pending.pop(fingerprint, None)
+                pending.pop(legacy_fingerprint, None)
                 continue
-            seen_candidates.add(fingerprint)
-            if not route.get("confirmed_arrival") and not observe_destination_candidate(pending, fingerprint, now):
+            seen_candidates.add(legacy_fingerprint)
+            if not route.get("confirmed_arrival") and not observe_destination_candidate(pending, legacy_fingerprint, now):
                 outcome.add("confirming")
                 changed = True
                 continue
@@ -3416,7 +3416,7 @@ async def _destination_alert_dispatch_once():
                     await channel.send(embed=build_destination_alert_embed(rule, aircraft, route))
                 notified[fingerprint], changed = now, True
                 outcome.add("sent")
-                pending.pop(fingerprint, None)
+                pending.pop(legacy_fingerprint, None)
             except discord.Forbidden:
                 outcome.add("send_failed")
                 logger.warning("早期目的地通知を送信できません: rule=%s", rule.get("id"))
