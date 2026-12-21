@@ -201,7 +201,7 @@ def read_state(directory, name, default):
         return default
 
 
-def build_admin_snapshot(directory, checks=None, arrivals=None, now=None):
+def build_admin_snapshot(directory, checks=None, arrivals=None, now=None, equipment_checks=None):
     now = time.time() if now is None else now
     destination = read_state(directory, "destination_alerts.json", {})
     equipment = read_state(directory, "equipment_alerts.json", {})
@@ -215,6 +215,26 @@ def build_admin_snapshot(directory, checks=None, arrivals=None, now=None):
     for checked_at, status, coverage in (checks or {}).values():
         name = status if now - checked_at <= 600 else "stale"
         check_counts[name] = check_counts.get(name, 0) + 1
+    equipment_counts = {}
+    for checked_at, status in (equipment_checks or {}).values():
+        name = status if now - checked_at <= 600 else "stale"
+        equipment_counts[name] = equipment_counts.get(name, 0) + 1
+
+    def active_rule_count(store, category):
+        count = 0
+        for rule in store.get("rules") or []:
+            if isinstance(rule.get("expires_at"), (int, float)) and rule["expires_at"] <= now:
+                continue
+            if rule.get("scope") == "personal":
+                config = personal.get(str(rule.get("owner_id"))) or {}
+                if ((config.get("category_enabled") or {}).get(category, config.get("enabled", True)) is False
+                        or float(config.get("muted_until") or 0) > now):
+                    continue
+            elif rule.get("enabled", True) is False:
+                continue
+            count += 1
+        return count
+
     active_counts = {}
     for config in personal.values():
         if not isinstance(config, dict):
@@ -232,8 +252,11 @@ def build_admin_snapshot(directory, checks=None, arrivals=None, now=None):
         "watchlist": len(watchlist), "users": len(personal),
         "destination_rules": len(destination.get("rules") or []),
         "equipment_rules": len(equipment.get("rules") or []),
+        "active_destination_rules": active_rule_count(destination, "destination"),
+        "active_equipment_rules": active_rule_count(equipment, "equipment"),
         "enabled_categories": active_counts,
         "destination_checks": check_counts,
+        "equipment_checks": equipment_counts,
         "pending_dms": len(queue),
         "pending_retries": sum(bool(item.get("retry_count")) for item in queue if isinstance(item, dict)),
         "history_entries": sum(len(items) for items in history.values() if isinstance(items, list)),
@@ -253,4 +276,10 @@ def build_admin_snapshot(directory, checks=None, arrivals=None, now=None):
     snapshot["watchlist_sync"] = {key: value for key, value in sync.items()
                                    if key in {"in_sync", "last_success_at", "local_count", "remote_count", "updated_at"}
                                    and isinstance(value, (int, float, bool))}
+    for key in ("last_success_at", "updated_at"):
+        if isinstance(sync.get(key), str):
+            try:
+                snapshot["watchlist_sync"][key] = datetime.fromisoformat(sync[key]).timestamp()
+            except ValueError:
+                pass
     return snapshot

@@ -695,6 +695,8 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             await discord_bot._equipment_alert_dispatch_once()
         recipient.send.assert_awaited_once()
         self.assertEqual(len(store["notified"]), 1)
+        self.assertEqual(discord_bot._equipment_rule_checks[1][1], "data_failed")
+        self.assertEqual(discord_bot._equipment_rule_checks[2][1], "sent")
 
     async def test_equipment_notifies_for_two_actual_operations_on_same_day(self):
         now = 1800000000
@@ -911,6 +913,14 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(discord_bot.valid_live_aircraft(plane, 1800000000))
         self.assertFalse(discord_bot.valid_live_aircraft({**plane, "seen": 5, "lat": None}, 1800000000))
         self.assertTrue(discord_bot.valid_live_aircraft({**plane, "seen": 5}, 1800000000))
+
+    def test_adsb_provider_waits_after_access_limit(self):
+        with patch.object(discord_bot, "_adsb_provider_retry_at", {}), patch.object(discord_bot.time, "monotonic", return_value=100) as clock:
+            discord_bot.record_adsb_provider_response("provider", "type", 403)
+            self.assertFalse(discord_bot.adsb_provider_ready("provider", "type"))
+            self.assertTrue(discord_bot.adsb_provider_ready("provider", "hex"))
+            clock.return_value = 701
+            self.assertTrue(discord_bot.adsb_provider_ready("provider", "type"))
 
     def test_adsb_fi_global_lookup_succeeds_without_other_providers(self):
         aircraft = {"hex": "aaf256", "flight": "WGN9804", "t": "MD11", "lat": 35, "lon": 115}

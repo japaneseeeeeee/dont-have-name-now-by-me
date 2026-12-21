@@ -191,10 +191,12 @@ ADSB_TIMEOUT = 8
 ADSB_FI_BASE = "https://opendata.adsb.fi/api"
 _adsb_fi_lock = threading.Lock()
 _adsb_fi_next_request = 0.0
+_adsb_provider_retry_at = {}
 HTTP_HEADERS = {"User-Agent": "aircraft-alert-bot/1.0"}
 DESTINATION_CALLSIGN_CACHE_SECONDS = 90
 _destination_callsign_evidence_cache = {}
 _destination_rule_checks = {}
+_equipment_rule_checks = {}
 _admin_arrival_rows = []
 _destination_arrivals_cache = {}
 _destination_arrivals_status = {}
@@ -921,6 +923,20 @@ def adsb_fi_request(path):
         return response
 
 
+def adsb_provider_ready(base, kind):
+    return time.monotonic() >= _adsb_provider_retry_at.get((base, kind), 0)
+
+
+def record_adsb_provider_response(base, kind, status):
+    """利用制限中の同一検索を繰り返さず、ほかのデータ源へ切り替える。"""
+    key = (base, kind)
+    delay = 600 if status in (401, 403) else 180 if status == 429 else 60 if status is None or status >= 500 else 0
+    if delay:
+        _adsb_provider_retry_at[key] = time.monotonic() + delay
+    else:
+        _adsb_provider_retry_at.pop(key, None)
+
+
 def adsb_lookup(kind: str, value: str):
     """kind は callsign / hex / type。見つかった機体のリストを返す。"""
     api_responded = False
@@ -936,10 +952,13 @@ def adsb_lookup(kind: str, value: str):
         except (requests.RequestException, ValueError):
             pass
     for base in ADSB_API_BASES:
+        if not adsb_provider_ready(base, kind):
+            continue
         try:
             r = tracked_get(
                 f"{base}/v2/{kind}/{value}", timeout=ADSB_TIMEOUT, headers=adsb_request_headers(base)
             )
+            record_adsb_provider_response(base, kind, r.status_code)
             if r.status_code == 404:
                 api_responded = True
                 continue
@@ -950,6 +969,7 @@ def adsb_lookup(kind: str, value: str):
             if aircraft:
                 return aircraft
         except (requests.RequestException, ValueError):
+            record_adsb_provider_response(base, kind, None)
             continue
     if not api_responded:
         raise AdsbUnavailableError("all ADS-B providers are unavailable")
@@ -967,10 +987,13 @@ def fetch_destination_callsign_evidence(icao24: str):
 
     evidence = {}
     for base in ADSB_API_BASES:
+        if not adsb_provider_ready(base, "hex"):
+            continue
         try:
             response = tracked_get(
                 f"{base}/v2/hex/{key}", timeout=ADSB_TIMEOUT, headers=adsb_request_headers(base),
             )
+            record_adsb_provider_response(base, "hex", response.status_code)
             if response.status_code != 200:
                 continue
             aircraft = next((
@@ -986,6 +1009,7 @@ def fetch_destination_callsign_evidence(icao24: str):
             if callsign:
                 evidence[base] = callsign
         except (requests.RequestException, ValueError, AttributeError):
+            record_adsb_provider_response(base, "hex", None)
             continue
     _destination_callsign_evidence_cache[key] = (
         time.monotonic() + DESTINATION_CALLSIGN_CACHE_SECONDS,
@@ -1527,6 +1551,17 @@ def format_personal_destination_rule(rule, enabled):
     coverage_text = {"area_only": "（空港周辺のみ）", "area_checked": "（空港周辺も確認）",
                      "schedule_checked": "（到着予定と実機を確認）"}.get(coverage, "")
     return line + f"｜{status_text}{coverage_text} <t:{int(checked_at)}:t>"
+
+
+def format_personal_equipment_rule(rule, enabled):
+    line = f"ID `{rule['id']}`｜`{rule['flight']}` × `{rule['equipment']}`" + expiry_label(rule)
+    if not enabled or rule_expired(rule):
+        return line
+    checked_at, status = _equipment_rule_checks.get(rule["id"], (0, "waiting"))
+    labels = {"waiting": "確認待ち", "no_aircraft": "該当便なし", "type_mismatch": "機種不一致",
+              "data_failed": "位置データ取得失敗", "sent": "通知済み", "notified": "通知済みの便",
+              "send_failed": "送信失敗", "disabled": "休止中", "expired": "期限終了"}
+    return line + "｜" + labels.get(status, status) + (f" <t:{int(checked_at)}:t>" if checked_at else "")
 
 
 class PersonalDestinationAddModal(discord.ui.Modal, title="個人早期通知を追加"):
@@ -2521,9 +2556,10 @@ async def handle_personal_panel_bridge(message):
             store = load_locked_json(EQUIPMENT_ALERTS_PATH, empty_store())
             rules = equipment_rules_for(store, user_id, "personal")
             config = load_locked_json(PERSONAL_SPECIALS_PATH, {}).get(str(user_id)) or {}
-            state = personal_status_label(personal_category_enabled(config, "equipment"))
+            enabled = personal_category_enabled(config, "equipment")
+            state = personal_status_label(enabled)
             result = (f"🔔 **便名に入る機種を監視｜{state}**\n" + "\n".join(
-                f"ID `{rule['id']}`｜`{rule['flight']}` × `{rule['equipment']}`" + expiry_label(rule) for rule in rules
+                format_personal_equipment_rule(rule, enabled) for rule in rules
             )) if rules else f"🔔 便名＋機種監視は{state}｜設定はありません。"
         elif operation == "equipment_remove" and args:
             target_ids = {
@@ -2891,11 +2927,13 @@ async def system_alert_dispatch():
 
 async def _equipment_alert_dispatch_once():
     """指定便へ対象機材が実際に入ったことをADS-Bで確認して通知する。"""
+    global _equipment_rule_checks
     if not bot.is_ready() or bot.is_closed():
         return
     store = await asyncio.to_thread(load_locked_json, EQUIPMENT_ALERTS_PATH, empty_store())
     rules = store.get("rules") or []
     if not rules:
+        _equipment_rule_checks = {}
         return
     personal_settings = await asyncio.to_thread(load_locked_json, PERSONAL_SPECIALS_PATH, {})
 
@@ -2904,6 +2942,8 @@ async def _equipment_alert_dispatch_once():
     operations = store.setdefault("flight_operations", {})
     changed = False
     live_cache = {}
+    failed_lookups = set()
+    checks = {rule["id"]: (now, "expired" if rule_expired(rule) else "disabled") for rule in rules}
     active_rules = [rule for rule in rules if personal_rule_enabled(rule, personal_settings, "equipment")]
     monitor_rows = await asyncio.to_thread(
         monitor_equipment_candidates, {rule.get("flight") for rule in active_rules if rule.get("flight")}, now,
@@ -2920,6 +2960,7 @@ async def _equipment_alert_dispatch_once():
             except AdsbUnavailableError:
                 logger.warning("機材通知の位置検索に失敗しました: %s。ほかの登録便を確認します", flight)
                 rows = []
+                failed_lookups.add(canonical)
             matching = {
                 str(aircraft.get("hex") or "").lower(): with_position_time(aircraft, time.time()) for aircraft in rows
                 if canonical_callsign(aircraft.get("flight")) == canonical
@@ -2932,6 +2973,8 @@ async def _equipment_alert_dispatch_once():
                 if not existing or not existing.get("t"):
                     matching[aircraft["hex"]] = aircraft
             live_cache[canonical] = list(matching.values())
+        checks[rule["id"]] = (now, "type_mismatch" if live_cache[canonical] else
+                              "data_failed" if canonical in failed_lookups else "no_aircraft")
         for aircraft in live_cache[canonical]:
             if not valid_live_aircraft(aircraft, time.time()) or not aircraft_matches(aircraft, equipment):
                 continue
@@ -2952,9 +2995,11 @@ async def _equipment_alert_dispatch_once():
                     migrated_at = stamp
                     break
             if event_key in notified:
+                checks[rule["id"]] = (now, "notified")
                 continue
             if migrated_at is not None:
                 notified[event_key] = migrated_at
+                checks[rule["id"]] = (now, "notified")
                 changed = True
                 continue
             route = await asyncio.to_thread(fetch_route, aircraft.get("flight"))
@@ -2979,15 +3024,18 @@ async def _equipment_alert_dispatch_once():
                         continue
                     await channel.send(embed=embed, nonce=nonce)
                 notified[event_key] = now
+                checks[rule["id"]] = (now, "sent")
                 record_event("equipment_notification_sent")
                 changed = True
                 latest = load_locked_json(EQUIPMENT_ALERTS_PATH, empty_store())
                 latest.setdefault("notified", {})[event_key] = now
                 save_locked_json(EQUIPMENT_ALERTS_PATH, latest)
             except discord.Forbidden:
+                checks[rule["id"]] = (now, "send_failed")
                 record_event("equipment_notification_failed")
                 logger.warning("機材通知を送信できません: rule=%s", rule.get("id"))
             except (discord.HTTPException, KeyError, TypeError, ValueError) as exc:
+                checks[rule["id"]] = (now, "send_failed")
                 record_event("equipment_notification_failed")
                 logger.error("機材通知の送信に失敗しました: rule=%s %s", rule.get("id"), exc)
 
@@ -3000,6 +3048,7 @@ async def _equipment_alert_dispatch_once():
         latest = load_locked_json(EQUIPMENT_ALERTS_PATH, empty_store())
         latest["notified"] = notified
         save_locked_json(EQUIPMENT_ALERTS_PATH, latest)
+    _equipment_rule_checks = checks
 
 
 @tasks.loop(seconds=120)
@@ -4030,8 +4079,8 @@ _admin_snapshot_last_error = 0.0
 ADMIN_SNAPSHOT_URL = "https://aircraft-alert.rwy-jp.workers.dev/internal/admin-snapshot"
 
 
-def publish_admin_snapshot(checks, arrivals):
-    payload = build_admin_snapshot(BASE_DIR, checks, arrivals)
+def publish_admin_snapshot(checks, arrivals, equipment_checks):
+    payload = build_admin_snapshot(BASE_DIR, checks, arrivals, equipment_checks=equipment_checks)
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     stamp = str(int(time.time()))
     message = f"aircraft-admin-snapshot:v1\n{stamp}\n{hashlib.sha256(body).hexdigest()}".encode()
@@ -4048,7 +4097,8 @@ async def admin_snapshot_dispatch():
     if not bot.is_ready() or bot.is_closed() or not TOKEN:
         return
     try:
-        await asyncio.to_thread(publish_admin_snapshot, dict(_destination_rule_checks), list(_admin_arrival_rows))
+        await asyncio.to_thread(publish_admin_snapshot, dict(_destination_rule_checks),
+                                list(_admin_arrival_rows), dict(_equipment_rule_checks))
     except (requests.RequestException, OSError, ValueError) as exc:
         now = time.time()
         if now - _admin_snapshot_last_error >= 1800:
