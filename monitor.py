@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+from equipment_alerts import IATA_TO_ICAO, canonical_callsign, normalize_equipment
 from route_corrections import correct_route
 from route_validation import (
     haversine_km,
@@ -135,6 +136,7 @@ WATCHLIST_FETCH_HEALTH_PATH = os.path.join(BASE_DIR, "watchlist_fetch_health.jso
 RECOVERY_PENDING_PATH = os.path.join(BASE_DIR, "recovery_pending.json")
 FLIGHT_CONTEXT_STATE_PATH = os.path.join(BASE_DIR, "flight_context_state.json")
 DESTINATION_ALERTS_PATH = os.path.join(BASE_DIR, "destination_alerts.json")
+EQUIPMENT_ALERTS_PATH = os.path.join(BASE_DIR, "equipment_alerts.json")
 PHOTO_CACHE_PATH = os.path.join(BASE_DIR, "photo_cache.json")
 SYSTEM_ALERT_COOLDOWN = 6 * 60 * 60
 WATCHLIST_FETCH_FAILURE_THRESHOLD = 3
@@ -145,12 +147,7 @@ MONITOR_LOCK_PATH = os.environ.get(
     "AIRCRAFT_MONITOR_LOCK", "/tmp/aircraft-alert-monitor.lock"
 )
 
-PERSONAL_AIRLINE_ALIASES = {
-    "JL": "JAL", "NH": "ANA", "MM": "APJ", "GK": "JJP", "BC": "SKY",
-    "7G": "SFJ", "NU": "JTA", "HD": "ADO", "IJ": "SJO", "6J": "SNJ",
-    "FW": "IBX", "OC": "ORC", "3X": "JAC", "DL": "DAL", "UA": "UAL",
-    "AA": "AAL", "KE": "KAL", "OZ": "AAR", "CX": "CPA", "SQ": "SIA",
-}
+PERSONAL_AIRLINE_ALIASES = IATA_TO_ICAO
 AIRPORT_WATCH_POINTS = {
     "HND": (35.5494, 139.7798, "羽田空港"),
     "NRT": (35.7720, 140.3929, "成田空港"),
@@ -404,8 +401,7 @@ def load_notified():
 
 
 def save_notified(notified):
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(notified, f, ensure_ascii=False)
+    save_shared_json(STATE_PATH, notified)
 
 
 def find_new_detections(states, watchlist, notified, now):
@@ -906,7 +902,8 @@ def _personal_filters_match(config, entry, aircraft):
     types = [_compact_filter(value) for value in filters.get("types") or []]
     if types:
         aircraft_type = _compact_filter(entry.get("type"))
-        if not any(value in aircraft_type for value in types):
+        normalized = normalize_equipment(aircraft_type)
+        if not any(normalize_equipment(value) == normalized or value in aircraft_type for value in types):
             return False
     return True
 
@@ -984,6 +981,7 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
     region_subscriptions = build_personal_region_subscriptions(active_configs)
     active_keys = set()
     events = []
+    regular_deliveries = set()
     watchlist = watchlist or {}
     # APIに現れた登録機だけを、逆引きした購読者へ照合する。
     for icao24, subscribers in subscriptions.items():
@@ -1015,6 +1013,7 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
             ):
                 continue
             notified[state_key] = now
+            regular_deliveries.add((user_id, icao24))
             events.append({
                 "event_key": state_key,
                 "user_id": user_id,
@@ -1050,15 +1049,6 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
             config = active_configs[user_id]
             if float(config.get("muted_until") or 0) > now:
                 continue
-            regular_entry = (config.get("aircraft") or {}).get(icao24)
-            regular_regions = config.get("regions") or []
-            if (regular_entry is not None
-                    and (config.get("category_enabled") or {}).get(
-                        "aircraft", config.get("enabled", True)) is not False
-                    and (
-                not regular_regions or region_key in regular_regions
-            )):
-                continue
             if _in_quiet_hours(config, now):
                 continue
             if not _personal_filters_match(config, entry, aircraft):
@@ -1072,6 +1062,8 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
             if last is not None:
                 continue
             notified[state_key] = now
+            if (user_id, icao24) in regular_deliveries:
+                continue
             events.append({
                 "event_key": state_key,
                 "alert_kind": "region",
@@ -1097,7 +1089,6 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
     for user_id, config in active_configs.items():
         if float(config.get("muted_until") or 0) > now:
             continue
-        registered = config.get("aircraft") or {}
         if (config.get("category_enabled") or {}).get(
                 "airport", config.get("enabled", True)) is False:
             continue
@@ -1110,12 +1101,7 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
             airport_lat, airport_lon, airport_name = point
             radius_km = max(10, min(float((airport_config or {}).get("radius_km", 50)), 200))
             for icao24, aircraft in aircraft_by_icao.items():
-                regular_entry = registered.get(icao24)
-                regular_enabled = regular_entry is not None and (
-                    (config.get("category_enabled") or {}).get(
-                        "aircraft", config.get("enabled", True)) is not False
-                )
-                if regular_enabled or icao24 not in watchlist:
+                if icao24 not in watchlist:
                     continue
                 if aircraft[5] is None or aircraft[6] is None:
                     continue
@@ -1134,6 +1120,8 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
                 if last is not None and now - last < RENOTIFY_SECONDS:
                     continue
                 notified[state_key] = now
+                if (str(user_id), icao24) in regular_deliveries:
+                    continue
                 events.append({
                     "event_key": state_key,
                     "user_id": str(user_id), "icao24": icao24,
@@ -1519,29 +1507,45 @@ def _tracked_icaos(watchlist, personal_settings):
     return {value for value in tracked if re.fullmatch(r"[0-9a-f]{6}", value)}
 
 
-def destination_context_icaos(states, rules, personal_settings):
-    """行き先監視の対象も、通常のOpenSky観測から共有する。"""
+def active_monitor_rules(rules, personal_settings, category):
     enabled = []
     for rule in rules:
         if not isinstance(rule, dict):
             continue
         config = personal_settings.get(str(rule.get("owner_id"))) or {}
-        active = ((config.get("category_enabled") or {}).get("destination", config.get("enabled", True))
+        active = ((config.get("category_enabled") or {}).get(category, config.get("enabled", True))
                   if rule.get("scope") == "personal" else rule.get("enabled", True))
         if active is not False:
             enabled.append(rule)
+    return enabled
+
+
+def destination_context_icaos(states, rules, personal_settings):
+    """行き先監視の対象も、通常のOpenSky観測から共有する。"""
+    enabled = active_monitor_rules(rules, personal_settings, "destination")
     tracked = {rule.get("icao24") for rule in enabled if rule.get("icao24")}
     airlines = {rule.get("airline") for rule in enabled if rule.get("airline")}
-    aliases = {**PERSONAL_AIRLINE_ALIASES, "KD": "WGN", "FX": "FDX", "5X": "UPS",
-               "KZ": "NCA", "CV": "CLX", "5Y": "GTI", "K4": "CKS"}
     for aircraft in states:
         if not isinstance(aircraft, (list, tuple)) or len(aircraft) < 2:
             continue
         callsign = str(aircraft[1] or "").strip().upper()
         match = re.match(r"^([A-Z]{3}|[A-Z0-9]{2})\d", callsign)
-        if match and aliases.get(match.group(1), match.group(1)) in airlines:
+        if match and IATA_TO_ICAO.get(match.group(1), match.group(1)) in airlines:
             tracked.add(str(aircraft[0] or "").lower())
     return {value for value in tracked if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{6}", value)}
+
+
+def equipment_context_icaos(states, rules, personal_settings):
+    flights = {
+        canonical_callsign(rule.get("flight"))
+        for rule in active_monitor_rules(rules, personal_settings, "equipment")
+        if rule.get("flight")
+    }
+    return {
+        str(aircraft[0]).lower() for aircraft in states
+        if aircraft and len(aircraft) >= 2 and canonical_callsign(aircraft[1]) in flights
+        and re.fullmatch(r"[0-9a-fA-F]{6}", str(aircraft[0]))
+    }
 
 
 def update_flight_context_state(states, tracked_icaos, previous_state, now):
@@ -1809,10 +1813,12 @@ def notify_discord(icao24, entry, aircraft, webhook_url, region_name, repeat=Fal
             "再通知" if repeat else "初回",
             "あり" if photo else "なし", "あり" if route_verified else "不一致/なし",
         )
+        return True
     except requests.exceptions.RequestException as exc:
         logger.error("Discord通知に失敗しました(%s): %s", label, exc)
         status = getattr(getattr(exc, "response", None), "status_code", None)
         queue_system_alert("Discord", "航空機通知の送信に失敗", str(exc), status)
+        return False
 
 
 def run_monitor():
@@ -1881,11 +1887,13 @@ def run_monitor():
     # Botが本人へDMするためのイベントキューへ渡す。
     personal_settings = load_shared_json(PERSONAL_SPECIALS_PATH, {})
     destination_rules = load_shared_json(DESTINATION_ALERTS_PATH, {}).get("rules") or []
+    equipment_rules = load_shared_json(EQUIPMENT_ALERTS_PATH, {}).get("rules") or []
     previous_flight_state = load_shared_json(FLIGHT_CONTEXT_STATE_PATH, {})
     _flight_observations, next_flight_state = update_flight_context_state(
         states,
         _tracked_icaos(watchlist, personal_settings)
-        | destination_context_icaos(states, destination_rules, personal_settings),
+        | destination_context_icaos(states, destination_rules, personal_settings)
+        | equipment_context_icaos(states, equipment_rules, personal_settings),
         previous_flight_state,
         now,
     )
@@ -1897,10 +1905,10 @@ def run_monitor():
         states, personal_settings, personal_notified, now, watchlist
     )
     enrich_personal_event_flight_context(personal_events)
+    append_personal_special_events(personal_events)
     append_personal_detection_history(personal_events, now)
     if personal_notified != original_personal_notified:
         save_shared_json(PERSONAL_SPECIAL_STATE_PATH, personal_notified)
-    append_personal_special_events(personal_events)
 
     to_notify, notified, currently_present = find_new_region_detections(
         states, watchlist, notified, now, region_by_icao
@@ -1910,11 +1918,17 @@ def run_monitor():
         region = REGIONS[region_key]
         if not region["webhook"]:
             continue
-        notify_discord(
+        if notify_discord(
             icao24, watchlist[icao24], aircraft,
             region["webhook"], region["name"], repeat,
-        )
-        region_notifications.add((icao24, region["webhook"]))
+        ):
+            region_notifications.add((icao24, region["webhook"]))
+        else:
+            key = f"{region_key}:{icao24}"
+            if key in original_notified:
+                notified[key] = original_notified[key]
+            else:
+                notified.pop(key, None)
 
     # 地方の範囲外にいる登録機は「日本周辺」へ先行通知する。
     # 地方へ入った後は地方通知へ切り替わるため、通常機が両方へ重複しない。
@@ -1929,12 +1943,17 @@ def run_monitor():
         outer_states, watchlist, notified, now, "japan_outer"
     )
     for icao24, aircraft, repeat in outer_notify:
-        notify_discord(
+        if not notify_discord(
             icao24, watchlist[icao24], aircraft,
             JAPAN_WEBHOOK_URL,
             "日本周辺",
             repeat,
-        )
+        ):
+            key = f"japan_outer:{icao24}"
+            if key in original_notified:
+                notified[key] = original_notified[key]
+            else:
+                notified.pop(key, None)
 
     # /nationwide がONの機体だけは、地方の範囲内でも地方と日本周辺の両方へ通知する。
     # 地方外の機体は上の日本周辺通知で処理済みなので、ここでは除外する。
@@ -1959,12 +1978,17 @@ def run_monitor():
                 "日本周辺通知を省略: %s は同じWebhookへ地方通知済みです", icao24
             )
             continue
-        notify_discord(
+        if not notify_discord(
             icao24, watchlist[icao24], aircraft,
             JAPAN_WEBHOOK_URL,
             "日本国内(全国通知)",
             repeat,
-        )
+        ):
+            key = f"nationwide:{icao24}"
+            if key in original_notified:
+                notified[key] = original_notified[key]
+            else:
+                notified.pop(key, None)
 
     if notified != original_notified:
         save_notified(notified)

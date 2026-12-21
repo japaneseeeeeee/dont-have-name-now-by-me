@@ -624,7 +624,10 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await discord_bot.get_destination_arrivals(nrt, now), [{"airport": "NRT"}])
             self.assertEqual(await discord_bot.get_destination_arrivals(kix, now), [{"airport": "KIX"}])
             self.assertEqual(await discord_bot.get_destination_arrivals(rjbb, now + 30), [{"airport": "KIX"}])
-            self.assertEqual(await discord_bot.get_destination_arrivals(nrt, now + 3601), [])
+            self.assertEqual(await discord_bot.get_destination_arrivals(nrt, now + 3601), [{"airport": "NRT"}])
+            # 再起動してインメモリキャッシュが消えても当日の保存データを使う。
+            discord_bot._destination_arrivals_cache.clear()
+            self.assertEqual(await discord_bot.get_destination_arrivals(nrt, now + 7200), [{"airport": "NRT"}])
             self.assertEqual([call.args for call in fetch.call_args_list], [("NRT",), ("KIX",)])
             self.assertNotIn("narita_arrival_budget", store)
             self.assertEqual(store["destination_arrival_budget"]["count"], 4)
@@ -655,6 +658,84 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             await discord_bot.equipment_alert_dispatch.coro()
         dispatch.assert_awaited_once()
         logged.assert_called_once()
+
+    async def test_equipment_dispatch_keeps_checking_rules_after_failed_lookup(self):
+        store = {"rules": [
+            {"id": 1, "owner_id": "123", "scope": "personal", "flight": "KD9804", "equipment": "MD11"},
+            {"id": 2, "owner_id": "123", "scope": "personal", "flight": "KE703", "equipment": "747-8"},
+        ], "notified": {}}
+        plane = {"hex": "abc123", "flight": "KAL703", "t": "B748"}
+        recipient = AsyncMock()
+        with (
+            patch.object(discord_bot, "load_locked_json", side_effect=lambda path, default: store if path == discord_bot.EQUIPMENT_ALERTS_PATH else {}),
+            patch.object(discord_bot, "save_locked_json"),
+            patch.object(discord_bot, "find_live_aircraft", side_effect=[discord_bot.AdsbUnavailableError(), []]),
+            patch.object(discord_bot, "monitor_equipment_candidates", return_value={"KAL703": [plane]}),
+            patch.object(discord_bot, "fetch_route", return_value=None),
+            patch.object(discord_bot.bot, "is_ready", return_value=True),
+            patch.object(discord_bot.bot, "is_closed", return_value=False),
+            patch.object(discord_bot.bot, "fetch_user", AsyncMock(return_value=recipient)),
+        ):
+            await discord_bot._equipment_alert_dispatch_once()
+        recipient.send.assert_awaited_once()
+        self.assertEqual(len(store["notified"]), 1)
+
+    def test_personal_queue_keeps_failed_event_until_success(self):
+        now = 1800000000
+        event = {"event_key": "123:abc123", "detected_at": now, "label": "TEST"}
+        other = {"event_key": "123:abc124", "detected_at": now}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "queue.json")
+            def read_queue(path, default):
+                with open(path) as stream:
+                    return json.load(stream)
+            with open(path, "w") as stream:
+                json.dump([event, other], stream)
+            with (
+                patch.object(discord_bot, "PERSONAL_SPECIAL_EVENTS_PATH", path),
+                patch.object(discord_bot, "load_locked_json", side_effect=read_queue),
+                patch.object(discord_bot.time, "time", return_value=now) as timer,
+            ):
+                self.assertEqual(discord_bot.consume_personal_special_events(), [event, other])
+                self.assertEqual(discord_bot.consume_personal_special_events(), [event, other])
+                discord_bot.finish_personal_special_event(event, retry_delay=30)
+                self.assertEqual(discord_bot.consume_personal_special_events(), [other])
+                timer.return_value = now + 31
+                ready = discord_bot.consume_personal_special_events()
+                self.assertEqual(len(ready), 2)
+                discord_bot.finish_personal_special_event(ready[0])
+                self.assertEqual(discord_bot.consume_personal_special_events(), [other])
+
+    async def test_schedule_fallback_uses_actual_overseas_aircraft(self):
+        now = datetime(2026, 12, 21, 1, tzinfo=timezone.utc).timestamp()
+        rule = {"id": 1, "airline": "WGN", "type": "MD11", "destination": "NRT"}
+        board = [{"number": "KD9804", "status": "EnRoute", "aircraft": {"model": "MD-11", "reg": "N804SN"}}]
+        store = {"arrival_snapshots": {"RJAA": {"fetched_at": now, "rows": board}}}
+        aircraft = {"hex": "aaf256", "flight": "WGN9804", "r": "N804SN", "t": "MD11",
+                    "lat": 35.0, "lon": 115.0, "alt_baro": 32000, "gs": 450, "track": 80}
+        candidates, checks = {}, {}
+        with (
+            patch.object(discord_bot, "load_locked_json", return_value=store),
+            patch.object(discord_bot, "lookup_destination_aircraft", AsyncMock(return_value=[aircraft])),
+            patch.object(discord_bot, "get_destination_arrivals", AsyncMock()) as fetch,
+        ):
+            await discord_bot.find_scheduled_fleet_candidates([rule], candidates, checks, now)
+        self.assertIn("aaf256", candidates)
+        self.assertTrue(candidates["aaf256"][0]["_schedule_candidate"])
+        fetch.assert_not_awaited()
+
+    def test_adsb_fi_global_lookup_succeeds_without_other_providers(self):
+        aircraft = {"hex": "aaf256", "flight": "WGN9804", "t": "MD11", "lat": 35, "lon": 115}
+        response = Mock(status_code=200)
+        response.json.return_value = {"ac": [aircraft]}
+        with (
+            patch.object(discord_bot, "adsb_fi_request", return_value=response) as fetch,
+            patch.object(discord_bot.requests, "get") as other,
+        ):
+            self.assertEqual(discord_bot.adsb_lookup("callsign", "WGN9804"),
+                             [dict(aircraft, _destination_source="adsb.fi")])
+        fetch.assert_called_once_with("/v2/callsign/WGN9804")
+        other.assert_not_called()
 
     def test_registration_lookup_uses_current_hexdb_endpoint(self):
         response = Mock(status_code=200, text="4010EE")

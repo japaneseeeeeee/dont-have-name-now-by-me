@@ -890,6 +890,29 @@ class PriorityTests(unittest.TestCase):
         self.assertEqual(events[0]["airport"], "HND")
         self.assertIn("airport:123:HND:abc123", notified)
 
+    def test_airport_watch_still_notifies_when_regular_rule_does_not_match(self):
+        aircraft = ["abc123", "ANA101", None, None, None, 139.80, 35.56, 1000, False, 100, 90, 0]
+        entry = {"label": "JA0001", "type": "B77W"}
+        settings = {"123": {"regions": ["kyushu"], "aircraft": {"abc123": entry},
+                            "airports": {"HND": {"radius_km": 50}}}}
+        events, _ = monitor.find_personal_special_events([aircraft], settings, {}, 100, {"abc123": entry})
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["airport"], "HND")
+        settings["123"]["regions"] = []
+        events, notified = monitor.find_personal_special_events([aircraft], settings, {}, 100, {"abc123": entry})
+        self.assertEqual(len(events), 1)
+        self.assertIn("airport:123:HND:abc123", notified)
+        events, _ = monitor.find_personal_special_events([aircraft], settings, notified, 101, {"abc123": entry})
+        self.assertEqual(events, [])
+
+    def test_equipment_callsign_is_tracked_from_ordinary_monitor(self):
+        states = [["abc123", "KAL703"], ["abc124", "WGN9804"], ["abc125", "KAL704"]]
+        rules = [{"scope": "personal", "owner_id": "123", "flight": "KE703"},
+                 {"scope": "personal", "owner_id": "456", "flight": "KD9804"}]
+        settings = {"123": {"category_enabled": {"equipment": True}},
+                    "456": {"category_enabled": {"equipment": False}}}
+        self.assertEqual(monitor.equipment_context_icaos(states, rules, settings), {"abc123"})
+
     def test_personal_mute_suppresses_notifications(self):
         aircraft = ["abc123", "ANA101", None, None, None, 139.0, 35.5, 1000, False, 100, 90, 0]
         settings = {"123": {"enabled": True, "muted_until": 200, "aircraft": {"abc123": {"label": "JA0001"}}}}

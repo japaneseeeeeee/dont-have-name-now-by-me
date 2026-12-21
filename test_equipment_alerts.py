@@ -23,6 +23,12 @@ class EquipmentAlertsTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(len(store["rules"]), 1)
 
+    def test_full_names_and_old_saved_aliases(self):
+        for value in ("747-8", "Boeing 747-8F", "B748", "74N"):
+            self.assertTrue(aircraft_matches({"t": "B748"}, value))
+        self.assertTrue(aircraft_matches({"t": "MD11"}, "McDonnell Douglas MD-11F"))
+        self.assertFalse(aircraft_matches({"t": "B744"}, "747-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
