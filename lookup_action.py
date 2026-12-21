@@ -7,9 +7,13 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import re
+import hashlib
+import hmac
+import time
 from datetime import datetime, timezone
 
 from equipment_alerts import normalize_equipment
+from system_metrics import service_for_url
 
 REPO = os.environ["GITHUB_REPOSITORY"]
 TOKEN = os.environ["GITHUB_TOKEN"]
@@ -27,6 +31,7 @@ IATA_TO_ICAO = {
     "LH": "DLH", "AF": "AFR", "KL": "KLM", "AY": "FIN", "EK": "UAE",
     "QR": "QTR", "EY": "ETD", "FX": "FDX", "5X": "UPS", "KZ": "NCA",
 }
+_action_usage = {}
 
 
 def request(url, method="GET", data=None, headers=None, timeout=60):
@@ -40,8 +45,46 @@ def request(url, method="GET", data=None, headers=None, timeout=60):
         h["Content-Type"] = "application/json"
 
     req = urllib.request.Request(url, data=body, headers=h, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    start = time.monotonic()
+    status = "通信失敗"
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status = r.status
+            return r.read()
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        raise
+    finally:
+        service = service_for_url(url)
+        row = _action_usage.setdefault(service, {"attempts": 0, "success": 0, "errors": 0, "limited": 0, "duration": 0})
+        row["attempts"] += 1
+        ok = isinstance(status, int) and 200 <= status < 400
+        row["success"] += int(ok)
+        row["errors"] += int(not ok)
+        row["limited"] += int(status == 429)
+        row["duration"] += round(time.monotonic() - start, 3)
+        row["last_status"] = str(status)
+        row["last_at"] = time.time()
+
+
+def publish_action_usage():
+    if not _action_usage or not os.environ.get("GITHUB_RUN_ID"):
+        return
+    payload = {"run_id": f"{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}", "providers": _action_usage}
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    stamp = str(int(time.time()))
+    signature = hmac.new(DISCORD_TOKEN.encode(),
+                         f"aircraft-admin-action:v1\n{stamp}\n{hashlib.sha256(body).hexdigest()}".encode(),
+                         hashlib.sha256).hexdigest()
+    try:
+        req = urllib.request.Request("https://aircraft-alert.rwy-jp.workers.dev/internal/admin-action-usage",
+            data=body, method="POST", headers={
+                "Content-Type": "application/json", "X-Snapshot-Time": stamp, "X-Snapshot-Signature": signature,
+            })
+        with urllib.request.urlopen(req, timeout=8):
+            pass
+    except (OSError, urllib.error.URLError):
+        print("管理サイトへのAPI利用数送信に失敗")
 
 
 def discord_send(channel_id, text, components=None):
@@ -799,4 +842,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        publish_action_usage()

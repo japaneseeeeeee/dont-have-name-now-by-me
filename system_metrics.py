@@ -9,9 +9,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-import requests
-
-
 JST = timezone(timedelta(hours=9))
 METRICS_PATH = os.environ.get(
     "AIRCRAFT_METRICS_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "system_metrics.sqlite3")
@@ -125,6 +122,7 @@ def record_event(kind, count=1, now=None):
 
 
 def tracked_request(method, url, **kwargs):
+    import requests
     started = time.monotonic()
     service = service_for_url(url)
     status = "通信失敗"
@@ -137,6 +135,7 @@ def tracked_request(method, url, **kwargs):
 
 
 def tracked_get(url, **kwargs):
+    import requests
     started = time.monotonic()
     status = "通信失敗"
     try:
@@ -150,7 +149,7 @@ def tracked_get(url, **kwargs):
 def usage_snapshot(now=None):
     now = time.time() if now is None else now
     today = datetime.fromtimestamp(now, JST).date()
-    first = (today - timedelta(days=6)).isoformat()
+    first = min(today.replace(day=1), today - timedelta(days=6)).isoformat()
     data = {"today": today.isoformat(), "providers": [], "days": [], "events": {}, "last_events": {}}
     try:
         with _connect() as db:
@@ -168,9 +167,11 @@ def usage_snapshot(now=None):
                 totals = days.setdefault(day, {"date": day, "attempts": 0, "errors": 0})
                 totals["attempts"] += attempts
                 totals["errors"] += errors
-                provider = providers.setdefault(service, {"name": service, "attempts": 0, "success": 0,
+                provider = providers.setdefault(service, {"name": service, "attempts": 0, "month_attempts": 0, "success": 0,
                                                            "errors": 0, "limited": 0, "duration": 0})
                 provider.update(last_status=status, last_at=last_at)
+                if day[:7] == today.isoformat()[:7]:
+                    provider["month_attempts"] += attempts
                 if day == today.isoformat():
                     for key, value in (("attempts", attempts), ("success", success), ("errors", errors),
                                        ("limited", limited), ("duration", duration)):

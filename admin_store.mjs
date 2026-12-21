@@ -2,6 +2,7 @@ import { dashboardHtml } from "./admin_dashboard.mjs";
 
 const encoder = new TextEncoder();
 const SNAPSHOT_PATH = "/internal/admin-snapshot";
+const ACTION_USAGE_PATH = "/internal/admin-action-usage";
 const API_PATH = "/admin/api/status";
 const ROOT = "https://aircraft-alert.rwy-jp.workers.dev";
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -56,7 +57,7 @@ async function safeStoreRequest(env, path, method = "GET", data) {
     const store = adminStore(env);
     if (!store) return null;
     const response = await store.fetch(`https://status.internal${path}`, {
-      method, ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+      method, signal: AbortSignal.timeout(2000), ...(data === undefined ? {} : { body: JSON.stringify(data) }),
     });
     return response.ok ? await response.json() : null;
   } catch (error) {
@@ -126,7 +127,7 @@ export async function handleAdminRequest(request, env, path, build) {
     if (!status) return Response.json({ error: "集計ストレージに接続できません" }, { status: 503, headers: NO_STORE });
     return Response.json({ ...status, worker_build: build, server_time: Date.now() }, { headers: NO_STORE });
   }
-  if (path === SNAPSHOT_PATH && request.method === "POST") {
+  if ((path === SNAPSHOT_PATH || path === ACTION_USAGE_PATH) && request.method === "POST") {
     const stamp = request.headers.get("X-Snapshot-Time") || "";
     const signature = request.headers.get("X-Snapshot-Signature") || "";
     if (!/^\d{10}$/.test(stamp) || Math.abs(Date.now() / 1000 - Number(stamp)) > 120) {
@@ -136,13 +137,17 @@ export async function handleAdminRequest(request, env, path, build) {
     const body = await request.arrayBuffer();
     if (body.byteLength > 150000) return new Response(null, { status: 413, headers: NO_STORE });
     const digest = bytesHex(await crypto.subtle.digest("SHA-256", body));
-    if (!(await verify(env.DISCORD_BOT_TOKEN, `aircraft-admin-snapshot:v1\n${stamp}\n${digest}`, signature))) {
+    const context = path === SNAPSHOT_PATH ? "aircraft-admin-snapshot:v1" : "aircraft-admin-action:v1";
+    if (!(await verify(env.DISCORD_BOT_TOKEN, `${context}\n${stamp}\n${digest}`, signature))) {
       return new Response(null, { status: 401, headers: NO_STORE });
     }
     let snapshot;
     try { snapshot = JSON.parse(new TextDecoder().decode(body)); } catch { return new Response(null, { status: 400, headers: NO_STORE }); }
-    if (!snapshot || typeof snapshot.generated_at !== "number") return new Response(null, { status: 400, headers: NO_STORE });
-    const result = await safeStoreRequest(env, "/snapshot", "POST", snapshot);
+    if (!snapshot || (path === SNAPSHOT_PATH && typeof snapshot.generated_at !== "number") ||
+        (path === ACTION_USAGE_PATH && !/^\d+-\d+$/.test(String(snapshot.run_id || "")))) {
+      return new Response(null, { status: 400, headers: NO_STORE });
+    }
+    const result = await safeStoreRequest(env, path === SNAPSHOT_PATH ? "/snapshot" : "/action-usage", "POST", snapshot);
     return new Response(null, { status: result ? 204 : 503, headers: NO_STORE });
   }
   return new Response(null, { status: 404, headers: NO_STORE });
@@ -192,21 +197,61 @@ export class AdminStatusStore {
         for (const key of old.keys()) if (key.slice(6) < dateJst(now - 30 * DAY)) await this.storage.delete(key);
         const boards = await this.storage.list({ prefix: "cache:" });
         for (const [key, board] of boards) if (now - board.captured_at > DAY) await this.storage.delete(key);
+        const actions = await this.storage.list({ prefix: "actions:" });
+        for (const key of actions.keys()) if (key.slice(8) < dateJst(now - 30 * DAY)) await this.storage.delete(key);
+        const batches = await this.storage.list({ prefix: "action-batch:" });
+        for (const [key, savedAt] of batches) if (now - savedAt > 7 * DAY) await this.storage.delete(key);
         await this.storage.put("cleanup", cleanupDay);
       }
       return Response.json({ ok: true });
     }
+    if (pathname === "/action-usage" && request.method === "POST") {
+      const batch = await request.json();
+      const dayKey = `actions:${dateJst(now)}`;
+      const batchKey = `action-batch:${batch.run_id}`;
+      await this.storage.transaction(async txn => {
+        if (await txn.get(batchKey)) return;
+        const day = await txn.get(dayKey) || {};
+        for (const [service, row] of Object.entries(batch.providers || {}).slice(0, 30)) {
+          const name = service.slice(0, 60);
+          const metric = day[name] || { attempts: 0, success: 0, errors: 0, limited: 0, duration: 0 };
+          for (const field of ["attempts", "success", "errors", "limited", "duration"]) {
+            metric[field] += Math.max(0, Number(row[field]) || 0);
+          }
+          metric.last_status = String(row.last_status || "");
+          metric.last_at = Number(row.last_at) || now / 1000;
+          day[name] = metric;
+        }
+        await txn.put(dayKey, day);
+        await txn.put(batchKey, now);
+      });
+      return Response.json({ ok: true });
+    }
     if (pathname === "/summary") {
       const dates = Array.from({ length: 7 }, (_, i) => dateJst(now - (6 - i) * DAY));
-      const usage = await this.storage.get(dates.map(day => `usage:${day}`));
-      const days = dates.map(date => {
-        const providers = usage.get(`usage:${date}`) || {};
-        return { date, attempts: Object.values(providers).reduce((sum, row) => sum + row.attempts, 0),
-          errors: Object.values(providers).reduce((sum, row) => sum + row.errors, 0) };
-      });
+      const today = dates.at(-1);
+      const monthDates = Array.from({ length: Number(today.slice(8)) }, (_, i) => dateJst(now - i * DAY));
+      const allDates = [...new Set([...dates, ...monthDates])];
+      const usage = await this.storage.get(allDates.flatMap(day => [`usage:${day}`, `actions:${day}`]));
+      const summary = prefix => {
+        const days = dates.map(date => {
+          const providers = usage.get(`${prefix}:${date}`) || {};
+          return { date, attempts: Object.values(providers).reduce((sum, row) => sum + row.attempts, 0),
+            errors: Object.values(providers).reduce((sum, row) => sum + row.errors, 0) };
+        });
+        const totals = {};
+        for (const date of monthDates) for (const [name, row] of Object.entries(usage.get(`${prefix}:${date}`) || {})) {
+          totals[name] = (totals[name] || 0) + row.attempts;
+        }
+        const current = usage.get(`${prefix}:${today}`) || {};
+        const providers = [...new Set([...Object.keys(totals), ...Object.keys(current)])].map(name => ({
+          name, attempts: 0, success: 0, errors: 0, limited: 0, duration: 0,
+          ...current[name], month_attempts: totals[name] || 0,
+        }));
+        return { providers, days, date: today };
+      };
       const latest = await this.storage.get("snapshot") || null;
-      const providers = Object.entries(usage.get(`usage:${dates.at(-1)}`) || {}).map(([name, row]) => ({ name, ...row }));
-      return Response.json({ mac: latest, worker: { providers, days, date: dates.at(-1) } });
+      return Response.json({ mac: latest, worker: summary("usage"), actions: summary("actions") });
     }
     if (pathname === "/airport-cache" && request.method === "GET") {
       const item = await this.storage.get(`cache:${searchParams.get("key")}`);

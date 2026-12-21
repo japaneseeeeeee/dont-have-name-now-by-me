@@ -771,6 +771,33 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             await discord_bot._destination_alert_dispatch_once()
             self.assertEqual(recipient.send.await_count, 2)
 
+    async def test_destination_progress_updates_existing_message_only_once(self):
+        rule = {"id": 1, "owner_id": "123", "scope": "personal", "destination": "NRT", "icao24": "abc123"}
+        aircraft = {"hex": "abc123", "flight": "WGN9804", "r": "N804SN", "lat": 35.77, "lon": 140.39, "alt_baro": "ground"}
+        route = {"origin": {"iata_code": "ICN"}, "destination": discord_bot.resolve_destination_airport("NRT"),
+                 "confirmed_arrival": discord_bot.time.time(), "arrivals_source": True}
+        message = SimpleNamespace(id=123, channel=SimpleNamespace(id=456), edit=AsyncMock())
+        reference = discord_bot.destination_message_reference(message, aircraft, route)
+        self.assertEqual(reference["stage"], "arrived")
+        refs = {"test": {**reference, "stage": "enroute"}}
+        channel = SimpleNamespace(fetch_message=AsyncMock(return_value=message))
+        with (
+            patch.object(discord_bot, "dispatch_rule_active", return_value=True),
+            patch.object(discord_bot.bot, "get_channel", return_value=channel),
+            patch.object(discord_bot, "load_locked_json", return_value={}),
+            patch.object(discord_bot, "save_locked_json"),
+        ):
+            await discord_bot.refresh_destination_message("test", refs, rule, aircraft, route)
+            await discord_bot.refresh_destination_message("test", refs, rule, aircraft, route)
+        self.assertEqual(refs["test"]["stage"], "arrived")
+        message.edit.assert_awaited_once()
+
+    def test_expired_personal_rule_is_inactive(self):
+        rule = {"scope": "personal", "owner_id": "123", "expires_at": 100}
+        with patch.object(discord_bot.time, "time", return_value=101):
+            self.assertFalse(discord_bot.personal_rule_enabled(rule, {}, "destination"))
+            self.assertFalse(discord_bot.personal_rule_enabled(rule, {}, "equipment"))
+
     def test_personal_queue_keeps_failed_event_until_success(self):
         now = 1800000000
         event = {"event_key": "123:abc123", "detected_at": now, "label": "TEST"}

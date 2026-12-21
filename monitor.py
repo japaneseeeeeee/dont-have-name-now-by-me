@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from system_metrics import tracked_get, tracked_request, record_event
 
-from equipment_alerts import IATA_TO_ICAO, canonical_callsign, normalize_equipment
+from equipment_alerts import IATA_TO_ICAO, canonical_callsign, normalize_equipment, rule_expired
 from route_corrections import correct_route
 from route_validation import (
     haversine_km,
@@ -1558,7 +1558,7 @@ def _tracked_icaos(watchlist, personal_settings):
 def active_monitor_rules(rules, personal_settings, category):
     enabled = []
     for rule in rules:
-        if not isinstance(rule, dict):
+        if not isinstance(rule, dict) or rule_expired(rule):
             continue
         config = personal_settings.get(str(rule.get("owner_id"))) or {}
         active = ((config.get("category_enabled") or {}).get(category, config.get("enabled", True))

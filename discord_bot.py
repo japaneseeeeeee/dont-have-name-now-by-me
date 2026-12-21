@@ -52,7 +52,7 @@ from discord.ext import commands, tasks
 
 from route_corrections import correct_route
 from lifecycle_review import registrations_in_tar1090, update_retirement_observations
-from equipment_alerts import IATA_TO_ICAO, add_rule, aircraft_matches, canonical_callsign, empty_store, normalize_equipment, track_flight_operation
+from equipment_alerts import IATA_TO_ICAO, add_rule, aircraft_matches, canonical_callsign, empty_store, normalize_equipment, track_flight_operation, parse_monitor_expiry, rule_expired
 from destination_alerts import (MAX_RULES as DESTINATION_ALERT_LIMIT, add_rule as add_destination_rule, empty_store as empty_destination_store, event_fingerprint, format_rule_target, observe_candidate as observe_destination_candidate, prune_notified as prune_destination_notified, prune_pending as prune_destination_pending, route_matches_destination, should_notify as should_notify_destination)
 from destination_alerts import DESTINATION_ARRIVALS_PREFIX, RECENT_ARRIVAL_SECONDS, airport_codes, match_scheduled_arrival
 from route_validation import route_matches_position, initial_bearing, heading_difference, haversine_km
@@ -1426,17 +1426,17 @@ class PersonalSettingsView(discord.ui.View):
         await interaction.response.send_message("飛行状態・航空会社・機種の絞り込みを解除しました。", ephemeral=True)
 
 
-async def create_personal_destination_rule(user_id, aircraft, destination):
+async def create_personal_destination_rule(user_id, aircraft, destination, duration=""):
     resolved = await asyncio.to_thread(resolve_personal_aircraft, aircraft)
     if resolved is None:
         return f"⚠️ `{aircraft}` のICAO24を特定できませんでした。"
     icao24, registration, aircraft_type = resolved
     return save_personal_destination_rule(
-        user_id, destination, registration=registration, icao24=icao24, aircraft_type=aircraft_type,
+        user_id, destination, duration=duration, registration=registration, icao24=icao24, aircraft_type=aircraft_type,
     )
 
 
-def create_personal_fleet_destination_rule(user_id, airline_input, type_input, destination):
+def create_personal_fleet_destination_rule(user_id, airline_input, type_input, destination, duration=""):
     alias = re.sub(r"[ .-]", "", airline_input.strip().upper())
     airline = {
         "FEDEX": "FDX", "FEDEXEXPRESS": "FDX", "FEDERALEXPRESS": "FDX",
@@ -1453,7 +1453,7 @@ def create_personal_fleet_destination_rule(user_id, airline_input, type_input, d
     if not re.fullmatch(r"[A-Z]{3,4}", destination.strip().upper()):
         return "⚠️ 空港コードは `NRT` や `RJAA` のように入力してください。"
     return save_personal_destination_rule(
-        user_id, destination, airline=airline, aircraft_type=aircraft_type,
+        user_id, destination, duration=duration, airline=airline, aircraft_type=aircraft_type,
     )
 
 
@@ -1465,19 +1465,40 @@ def normalize_destination_type(value):
     }.get(code, code)
 
 
-def save_personal_destination_rule(user_id, destination, **target):
+def expiry_label(rule):
+    expires_at = rule.get("expires_at")
+    if not isinstance(expires_at, (int, float)):
+        return ""
+    return "｜期限終了" if rule_expired(rule) else f"｜<t:{int(expires_at)}:f>まで"
+
+
+def save_personal_destination_rule(user_id, destination, duration="", **target):
+    try:
+        expires_at = parse_monitor_expiry(duration)
+    except ValueError:
+        return "⚠️ 期限は `24h`、`7d`、`2026-12-31` の形式で90日以内を指定してください。"
     store = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
     personal_rules = [
         rule for rule in store.get("rules", [])
-        if rule.get("scope") == "personal" and str(rule.get("owner_id")) == str(user_id)
+        if rule.get("scope") == "personal" and str(rule.get("owner_id")) == str(user_id) and not rule_expired(rule)
     ]
-    if len(personal_rules) >= PERSONAL_DESTINATION_LIMIT:
-        return f"⚠️ 個人早期通知は{PERSONAL_DESTINATION_LIMIT}件まで登録できます。"
     rule, created = add_destination_rule(
         store, destination=destination, owner_id=user_id, scope="personal", **target,
     )
     if rule is None:
         return "⚠️ 空港コードは `NRT` または `RJAA` のように3〜4文字で指定してください。"
+    if (created or rule_expired(rule)) and len(personal_rules) >= PERSONAL_DESTINATION_LIMIT:
+        if created:
+            store["rules"].remove(rule)
+        return f"⚠️ 個人早期通知は{PERSONAL_DESTINATION_LIMIT}件まで登録できます。"
+    if expires_at is not None and (created or rule.get("expires_at") != expires_at):
+        rule["expires_at"] = expires_at
+        save_locked_json(DESTINATION_ALERTS_PATH, store)
+        return f"✅ ID `{rule['id']}`：{format_rule_target(rule)} → `{rule['destination']}` を登録しました。{expiry_label(rule)}"
+    if not created and rule_expired(rule):
+        rule.pop("expires_at", None)
+        save_locked_json(DESTINATION_ALERTS_PATH, store)
+        return f"✅ ID `{rule['id']}` の監視を再開しました。"
     if not created:
         return f"ℹ️ ID `{rule['id']}`：{format_rule_target(rule)} → `{rule['destination']}` は登録済みです。"
     save_locked_json(DESTINATION_ALERTS_PATH, store)
@@ -1493,8 +1514,8 @@ def personal_destination_rules(user_id):
 
 
 def format_personal_destination_rule(rule, enabled):
-    line = f"ID `{rule['id']}`｜{format_rule_target(rule)} → `{rule['destination']}`"
-    if not enabled:
+    line = f"ID `{rule['id']}`｜{format_rule_target(rule)} → `{rule['destination']}`" + expiry_label(rule)
+    if not enabled or rule_expired(rule):
         return line
     check = _destination_rule_checks.get(rule["id"])
     if check is None:
@@ -1680,6 +1701,8 @@ def personal_status_label(enabled):
 
 def personal_rule_enabled(rule, personal_settings, category):
     """目的地・機材通知を機能ボタン単位で有効化する。"""
+    if rule_expired(rule):
+        return False
     if rule.get("scope") != "personal":
         return rule.get("enabled", True) is not False
     config = (personal_settings or {}).get(str(rule.get("owner_id"))) or {}
@@ -2379,9 +2402,9 @@ async def handle_personal_panel_bridge(message):
         elif operation == "destination_add" and len(args) >= 2:
             lines = []
             for aircraft in split_bulk_values(args[0]):
-                lines.append(await create_personal_destination_rule(user_id, aircraft, args[1]))
+                lines.append(await create_personal_destination_rule(user_id, aircraft, args[1], args[2] if len(args) > 2 else ""))
             result = "🌍 **行き先監視の一括登録結果**\n" + "\n".join(lines)
-        elif operation == "destination_fleet_add" and len(args) == 3:
+        elif operation == "destination_fleet_add" and len(args) in (3, 4):
             result = create_personal_fleet_destination_rule(user_id, *args)
         elif operation == "destination_list":
             _, rules = personal_destination_rules(user_id)
@@ -2463,20 +2486,32 @@ async def handle_personal_panel_bridge(message):
                 save_locked_json(PERSONAL_SPECIALS_PATH, settings)
             result = "🏢 **空港ウォッチの一括削除結果**\n" + "\n".join(lines)
         elif operation == "equipment_add" and len(args) >= 2:
+            try:
+                expires_at = parse_monitor_expiry(args[2] if len(args) > 2 else "")
+            except ValueError:
+                await message.channel.send("⚠️ 期限は `24h`、`7d`、`2026-12-31` の形式で90日以内を指定してください。")
+                return True
             store = load_locked_json(EQUIPMENT_ALERTS_PATH, empty_store())
-            current = equipment_rules_for(store, user_id, "personal")
+            current = [rule for rule in equipment_rules_for(store, user_id, "personal") if not rule_expired(rule)]
             lines, changed = [], False
             for flight in split_bulk_values(args[0]):
-                if len(current) >= EQUIPMENT_ALERT_LIMIT:
+                rule, created = add_rule(store, owner_id=user_id, scope="personal", flight=flight, equipment=args[1])
+                if (created or rule_expired(rule)) and len(current) >= EQUIPMENT_ALERT_LIMIT:
+                    if created:
+                        store["rules"].remove(rule)
                     lines.append(f"⚠️ `{flight}`：上限{EQUIPMENT_ALERT_LIMIT}件に達しています。")
                     continue
-                rule, created = add_rule(store, owner_id=user_id, scope="personal", flight=flight, equipment=args[1])
                 if not rule["flight"] or not rule["equipment"]:
                     lines.append(f"⚠️ `{flight}`：便名と機材コードを確認してください。")
-                elif created:
-                    current.append(rule)
+                elif created or expires_at is not None or rule_expired(rule):
+                    if expires_at is not None:
+                        rule["expires_at"] = expires_at
+                    elif rule_expired(rule):
+                        rule.pop("expires_at", None)
+                    if rule not in current:
+                        current.append(rule)
                     changed = True
-                    lines.append(f"✅ ID `{rule['id']}`：`{rule['flight']}` × `{rule['equipment']}` を登録。")
+                    lines.append(f"✅ ID `{rule['id']}`：`{rule['flight']}` × `{rule['equipment']}` を登録。" + expiry_label(rule))
                 else:
                     lines.append(f"ℹ️ ID `{rule['id']}`：登録済みです。")
             if changed:
@@ -2488,7 +2523,7 @@ async def handle_personal_panel_bridge(message):
             config = load_locked_json(PERSONAL_SPECIALS_PATH, {}).get(str(user_id)) or {}
             state = personal_status_label(personal_category_enabled(config, "equipment"))
             result = (f"🔔 **便名に入る機種を監視｜{state}**\n" + "\n".join(
-                f"ID `{rule['id']}`｜`{rule['flight']}` × `{rule['equipment']}`" for rule in rules
+                f"ID `{rule['id']}`｜`{rule['flight']}` × `{rule['equipment']}`" + expiry_label(rule) for rule in rules
             )) if rules else f"🔔 便名＋機種監視は{state}｜設定はありません。"
         elif operation == "equipment_remove" and args:
             target_ids = {
@@ -3067,6 +3102,8 @@ def build_destination_alert_embed(rule, aircraft, route):
         embed.add_field(name="実際の到着（確認）", value=f"<t:{int(arrived)}:f>", inline=False)
     else:
         embed.add_field(name="概算到着", value=_format_eta(_destination_eta_minutes(aircraft, route)), inline=True)
+        if destination_progress(aircraft, route) == "approaching":
+            embed.add_field(name="飛行段階", value="到着空港に接近中", inline=False)
     scheduled_arrival = route.get("scheduled_arrival")
     if route.get("arrivals_source") and scheduled_arrival is not None:
         embed.add_field(
@@ -3083,6 +3120,54 @@ def build_destination_alert_embed(rule, aircraft, route):
         footer = "予定経路と実測位置を照合｜当日の到着予定は未確認"
     embed.set_footer(text=footer)
     return embed
+
+
+def destination_progress(aircraft, route):
+    if route.get("confirmed_arrival"):
+        return "arrived"
+    distance = _destination_distance_km(aircraft, route)
+    altitude = aircraft.get("alt_baro")
+    rate = aircraft.get("baro_rate")
+    if (route.get("arrivals_source") or final_approach_matches_airport(aircraft, route)) and (
+        distance is not None and distance <= 100 and isinstance(altitude, (int, float))
+        and altitude <= 18000 and isinstance(rate, (int, float)) and rate < 0
+    ):
+        return "approaching"
+    return "enroute"
+
+
+def destination_message_reference(message, aircraft, route):
+    channel_id, message_id = getattr(getattr(message, "channel", None), "id", None), getattr(message, "id", None)
+    if isinstance(channel_id, int) and isinstance(message_id, int):
+        return {"channel_id": channel_id, "message_id": message_id, "stage": destination_progress(aircraft, route)}
+    return None
+
+
+async def refresh_destination_message(fingerprint, refs, rule, aircraft, route):
+    ref = refs.get(fingerprint)
+    if not ref:
+        return
+    stages = {"enroute": 0, "approaching": 1, "arrived": 2}
+    stage = destination_progress(aircraft, route)
+    if stages[stage] <= stages.get(ref.get("stage"), 0) or time.time() - float(ref.get("last_attempt") or 0) < 300:
+        return
+    if not dispatch_rule_active(DESTINATION_ALERTS_PATH, rule, "destination"):
+        return
+    ref["last_attempt"] = time.time()
+    try:
+        channel = bot.get_channel(ref["channel_id"]) or await bot.fetch_channel(ref["channel_id"])
+        message = await channel.fetch_message(ref["message_id"])
+        if not dispatch_rule_active(DESTINATION_ALERTS_PATH, rule, "destination"):
+            return
+        await message.edit(embed=build_destination_alert_embed(rule, aircraft, route))
+        ref["stage"] = stage
+        record_event("destination_message_updated")
+    except Exception as exc:
+        logger.warning("目的地通知の進捗更新に失敗: %s", type(exc).__name__)
+        record_event("destination_update_failed")
+    latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
+    latest.setdefault("message_refs", {})[fingerprint] = ref
+    save_locked_json(DESTINATION_ALERTS_PATH, latest)
 
 
 def destination_route_matches_position(aircraft, route):
@@ -3766,6 +3851,7 @@ async def _destination_alert_dispatch_once():
     notified = store.setdefault("notified", {})
     pending = store.setdefault("pending", {})
     operations = store.setdefault("flight_operations", {})
+    message_refs = store.setdefault("message_refs", {})
     changed, route_cache, seen_candidates = False, {}, set()
     arrival_rows = []
     for icao24, (aircraft, aircraft_rules) in candidates.items():
@@ -3852,6 +3938,7 @@ async def _destination_alert_dispatch_once():
                 outcome.add("notified")
                 pending.pop(confirmation_key, None)
                 pending.pop(legacy_fingerprint, None)
+                await refresh_destination_message(fingerprint, message_refs, rule, aircraft, route)
                 continue
             if not new_operation and confirmation_key not in pending and legacy_fingerprint in pending:
                 pending[confirmation_key] = pending.pop(legacy_fingerprint)
@@ -3870,14 +3957,14 @@ async def _destination_alert_dispatch_once():
                         continue
                     if not valid_live_aircraft(aircraft, time.time(), historical_arrival=True):
                         continue
-                    await recipient.send(embed=build_destination_alert_embed(rule, aircraft, route), nonce=fingerprint)
+                    sent_message = await recipient.send(embed=build_destination_alert_embed(rule, aircraft, route), nonce=fingerprint)
                 else:
                     channel = bot.get_channel(DESTINATION_ALERT_CHANNEL_ID) or await bot.fetch_channel(DESTINATION_ALERT_CHANNEL_ID)
                     if not dispatch_rule_active(DESTINATION_ALERTS_PATH, rule, "destination"):
                         continue
                     if not valid_live_aircraft(aircraft, time.time(), historical_arrival=True):
                         continue
-                    await channel.send(embed=build_destination_alert_embed(rule, aircraft, route), nonce=fingerprint)
+                    sent_message = await channel.send(embed=build_destination_alert_embed(rule, aircraft, route), nonce=fingerprint)
                 notified[fingerprint], changed = now, True
                 record_event("destination_notification_sent")
                 outcome.add("sent")
@@ -3885,6 +3972,10 @@ async def _destination_alert_dispatch_once():
                 latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
                 latest.setdefault("notified", {})[fingerprint] = now
                 latest.setdefault("pending", {}).pop(confirmation_key, None)
+                reference = destination_message_reference(sent_message, aircraft, route)
+                if reference:
+                    latest.setdefault("message_refs", {})[fingerprint] = reference
+                    message_refs[fingerprint] = reference
                 save_locked_json(DESTINATION_ALERTS_PATH, latest)
             except discord.Forbidden:
                 record_event("destination_notification_failed")
@@ -3906,6 +3997,7 @@ async def _destination_alert_dispatch_once():
         # API照会中に追加・削除された設定を、監視開始時の内容で上書きしない。
         latest = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
         latest.update(notified=cleaned, pending=cleaned_pending)
+        latest["message_refs"] = {key: value for key, value in (latest.get("message_refs") or {}).items() if key in cleaned}
         save_locked_json(DESTINATION_ALERTS_PATH, latest)
     checked_at = time.time()
     checks = {}

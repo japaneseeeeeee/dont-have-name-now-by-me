@@ -815,7 +815,7 @@ assert.deepEqual(watchlistAirportCommand.data.options, [
   { name: "airport", value: "NRT" },
   { name: "watchlist_only", value: true },
 ]);
-assert.equal(worker.WORKER_BUILD, "2026-12-21-admin-dashboard-v23");
+assert.equal(worker.WORKER_BUILD, "2026-12-21-admin-dashboard-v24");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
 const kansaiIataPath = "/internal/destination-arrivals/kix";
@@ -941,7 +941,7 @@ responseBody = await response.json();
 assert.equal(responseBody.type, 9);
 assert.equal(responseBody.data.custom_id, "personal_modal|destination_fleet_add");
 assert.deepEqual(responseBody.data.components.map(row => row.components[0].custom_id),
-  ["airline", "aircraft_type", "destination"]);
+  ["airline", "aircraft_type", "destination", "duration"]);
 
 response = worker.personalModalSubmit({
   user: { id: "123" },
@@ -951,11 +951,12 @@ response = worker.personalModalSubmit({
       { components: [{ custom_id: "airline", value: "FedEx" }] },
       { components: [{ custom_id: "aircraft_type", value: "MD-11" }] },
       { components: [{ custom_id: "destination", value: "NRT" }] },
+      { components: [{ custom_id: "duration", value: "24h" }] },
     ],
   },
 });
 responseBody = await response.json();
-assert.match(responseBody.data.content, /__PERSONAL_PANEL__\|123\|destination_fleet_add\|FedEx\|MD-11\|NRT/);
+assert.match(responseBody.data.content, /__PERSONAL_PANEL__\|123\|destination_fleet_add\|FedEx\|MD-11\|NRT\|24h/);
 
 response = worker.handlePersonalPanelButton({
   user: { id: "123" },

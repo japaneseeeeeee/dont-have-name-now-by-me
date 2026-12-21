@@ -1,6 +1,8 @@
 """便名と実際の機材を照合する通知ルール用ヘルパー。"""
 
 import re
+import time
+from datetime import datetime, timedelta, timezone
 
 
 # IATA航空会社コード → ICAOコード(コールサインの先頭3文字)。
@@ -34,6 +36,28 @@ def canonical_callsign(value):
         return callsign
     airline, number, suffix = match.groups()
     return IATA_TO_ICAO.get(airline, airline) + str(int(number)) + (suffix or "")
+
+
+def parse_monitor_expiry(value, now=None):
+    """期間またはJSTの日付を監視終了時刻へ変換する。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    now = time.time() if now is None else now
+    relative = re.fullmatch(r"(\d+)([hd])", text)
+    if relative:
+        expiry = now + int(relative[1]) * (3600 if relative[2] == "h" else 86400)
+    else:
+        parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone(timedelta(hours=9)))
+        expiry = (parsed + timedelta(days=1)).timestamp()
+    if not 0 < expiry - now <= 90 * 86400:
+        raise ValueError("監視期限は現在から90日以内で指定してください")
+    return expiry
+
+
+def rule_expired(rule, now=None):
+    expiry = rule.get("expires_at")
+    return isinstance(expiry, (int, float)) and expiry <= (time.time() if now is None else now)
 
 
 def track_flight_operation(operations, aircraft, now, planned_arrival=None):

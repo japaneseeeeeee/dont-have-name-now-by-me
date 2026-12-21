@@ -23,10 +23,11 @@ export { AdminStatusStore };
  */
 
 const UA = "aircraft-alert-worker/1.0";
+const METRICS_ENV = Symbol("metrics-env");
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-21-admin-dashboard-v23";
+const WORKER_BUILD = "2026-12-21-admin-dashboard-v24";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -76,7 +77,7 @@ const IATA_TO_ICAO = {
 export default {
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
-    if (path === "/admin" || path.startsWith("/admin/") || path === "/internal/admin-snapshot") {
+    if (path === "/admin" || path.startsWith("/admin/") || path === "/internal/admin-snapshot" || path === "/internal/admin-action-usage") {
       return handleAdminRequest(request, env, path, WORKER_BUILD);
     }
     if (path.startsWith(DESTINATION_ARRIVALS_PREFIX)) {
@@ -97,6 +98,8 @@ export default {
     } catch {
       return new Response("bad request", { status: 400 });
     }
+
+    interaction[METRICS_ENV] = env;
 
     // 1: PING(Discordが、エンドポイントURLの確認に送ってくる)
     if (interaction.type === 1) return json({ type: 1 });
@@ -854,7 +857,7 @@ async function processWatchAddButton(interaction, env) {
   try {
     const [, icao24, registration] = String(interaction.data.custom_id || "").split("|");
     if (!HEX6.test(icao24 || "") || !registration) throw new Error("invalid watchadd custom_id");
-    const typeName = (await lookupAircraftType(icao24)) || UNKNOWN_TYPE;
+    const typeName = (await lookupAircraftType(icao24, env)) || UNKNOWN_TYPE;
     const outcome = await updateWatchlist(env, (wl) => {
       if (wl[icao24] !== undefined) {
         return { changed: false, existing: normalize(wl[icao24]).label };
@@ -937,7 +940,7 @@ async function editOriginal(interaction, message) {
   const url = `${DISCORD_API}/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const r = await fetch(url, {
+      const r = await trackedWorkerFetch(interaction[METRICS_ENV] || {}, "Discord API", url, {
         method: "PATCH",
         headers: { "content-type": "application/json", "user-agent": UA },
         body: JSON.stringify(payload),
@@ -956,7 +959,7 @@ async function sendFollowup(interaction, message) {
   const privateFlags = interaction.data?.name === "airport" ? { flags: 64 } : {};
   const payload = { allowed_mentions: { parse: [] }, ...privateFlags, ...message };
   if (payload.content) payload.content = payload.content.slice(0, 2000);
-  const r = await fetch(`${DISCORD_API}/webhooks/${interaction.application_id}/${interaction.token}`, {
+  const r = await trackedWorkerFetch(interaction[METRICS_ENV] || {}, "Discord API", `${DISCORD_API}/webhooks/${interaction.application_id}/${interaction.token}`, {
     method: "POST",
     headers: { "content-type": "application/json", "user-agent": UA },
     body: JSON.stringify(payload),
@@ -1205,7 +1208,7 @@ async function handleAdminButton(interaction, env, ctx) {
 
 async function refreshMenuMessage(interaction) {
   // 新しいメニューを先に作り、成功した場合だけ古いメニューを削除する。
-  const created = await fetch(`${DISCORD_API}/webhooks/${interaction.application_id}/${interaction.token}?wait=true`, {
+  const created = await trackedWorkerFetch(interaction[METRICS_ENV] || {}, "Discord API", `${DISCORD_API}/webhooks/${interaction.application_id}/${interaction.token}?wait=true`, {
     method: "POST",
     headers: { "content-type": "application/json", "user-agent": UA },
     body: JSON.stringify({ allowed_mentions: { parse: [] }, ...cmdMenu() }),
@@ -1214,7 +1217,7 @@ async function refreshMenuMessage(interaction) {
     console.error("refresh menu create failed:", created.status, await created.text());
     return;
   }
-  const removed = await fetch(
+  const removed = await trackedWorkerFetch(interaction[METRICS_ENV] || {}, "Discord API",
     `${DISCORD_API}/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`,
     { method: "DELETE", headers: { "user-agent": UA } },
   );
@@ -1269,11 +1272,13 @@ function personalModal(action) {
     destination_add: { title: "登録機＋到着空港を一括追加", rows: [
       textInput("aircraft", "機体（空白・カンマ区切り）", "例: A7-BBA, A7-BBC", true, 500),
       textInput("destination", "目的空港", "例: NRT / RJAA", true, 4),
+      textInput("duration", "監視期限（空欄は無期限）", "例: 24h、7d、2026-12-31", false, 20),
     ] },
     destination_fleet_add: { title: "航空会社＋機種の行き先監視", rows: [
       textInput("airline", "航空会社名・ICAO・IATAコード", "例: FedEx / FDX / FX", true, 35),
       textInput("aircraft_type", "機種コード", "例: MD-11 / MD11 / B77W", true, 20),
       textInput("destination", "目的空港", "例: NRT / RJAA", true, 4),
+      textInput("duration", "監視期限（空欄は無期限）", "例: 24h、7d、2026-12-31", false, 20),
     ] },
     destination_remove: { title: "行き先の設定を一括削除", rows: [
       textInput("rule_id", "登録ID（空白・カンマ区切り）", "例: 1, 2, 3", true, 200),
@@ -1288,6 +1293,7 @@ function personalModal(action) {
     equipment_add: { title: "便名＋機種を一括追加", rows: [
       textInput("flight", "便名（空白・カンマ区切り）", "例: JL12, JL14, JL16", true, 300),
       textInput("equipment", "機材コード", "例: B77W", true, 12),
+      textInput("duration", "監視期限（空欄は無期限）", "例: 24h、7d、2026-12-31", false, 20),
     ] },
     equipment_remove: { title: "便名＋機種の設定を一括削除", rows: [
       textInput("rule_id", "登録ID（空白・カンマ区切り）", "例: 1, 2, 3", true, 200),
@@ -1636,12 +1642,12 @@ function personalModalSubmit(interaction) {
     aircraft_remove: [values.aircraft],
     region_add: [values.aircraft, values.region],
     region_remove: [values.aircraft, values.region],
-    destination_add: [values.aircraft, values.destination],
-    destination_fleet_add: [values.airline, values.aircraft_type, values.destination],
+    destination_add: [values.aircraft, values.destination, ...(values.duration ? [values.duration] : [])],
+    destination_fleet_add: [values.airline, values.aircraft_type, values.destination, ...(values.duration ? [values.duration] : [])],
     destination_remove: [values.rule_id],
     airport_add: [values.airport, values.radius || "50"],
     airport_remove: [values.airport],
-    equipment_add: [values.flight, values.equipment],
+    equipment_add: [values.flight, values.equipment, ...(values.duration ? [values.duration] : [])],
     equipment_remove: [values.rule_id],
   }[action];
   return args ? personalBridge(interaction, action, args)
@@ -1828,7 +1834,7 @@ async function cmdAdd(o, env, interaction) {
     const resolved = await Promise.all(tails.map(async (registration) => {
       const hex = await lookupIcao24(registration);
       if (!hex) return { registration, error: "ICAO24を確認できませんでした" };
-      const aircraftType = typeName || (await lookupAircraftType(hex)) || UNKNOWN_TYPE;
+      const aircraftType = typeName || (await lookupAircraftType(hex, env)) || UNKNOWN_TYPE;
       return { registration, icao24: hex.toLowerCase(), type: aircraftType };
     }));
     const valid = resolved.filter((item) => item.icao24);
@@ -1873,7 +1879,7 @@ async function cmdAdd(o, env, interaction) {
     }
   }
   icao24 = icao24.toLowerCase();
-  if (!typeName) typeName = (await lookupAircraftType(icao24)) || UNKNOWN_TYPE;
+  if (!typeName) typeName = (await lookupAircraftType(icao24, env)) || UNKNOWN_TYPE;
 
   const outcome = await updateWatchlist(env, (wl) => {
     if (wl[icao24] !== undefined) return { changed: false, existing: normalize(wl[icao24]).label };
@@ -1983,7 +1989,7 @@ async function cmdInfo(o, env, interaction = null) {
   // Cloudflare側のリポジトリ変数やブランチ設定が一時的にずれていても、
   // 公開中の正規watchlistを参照して登録機を見失わないようにする。
   if (!entry && !icao24) {
-    const canonical = await readCanonicalWatchlist();
+    const canonical = await readCanonicalWatchlist(env);
     const found = Object.entries(canonical).find(([id, value]) =>
       id.toUpperCase() === compact || normalizeRegistration(normalize(value).label) === compact,
     );
@@ -2002,7 +2008,7 @@ async function cmdInfo(o, env, interaction = null) {
   const normalized = entry ? normalize(entry) : { label: "", type: UNKNOWN_TYPE };
   const [details, liveAircraft] = await Promise.all([
     lookupAircraftDetails(icao24, env),
-    adsbLookup("hex", icao24),
+    adsbLookup("hex", icao24, env),
   ]);
   const registration = (
     normalized.label && normalized.label !== "?" ? normalized.label
@@ -2438,7 +2444,7 @@ async function readWatchlist(env, { allowFallback = true } = {}) {
     ) {
       return { data: JSON.parse(JSON.stringify(watchlistCache.data)), sha: watchlistCache.sha };
     }
-    const data = await readCanonicalWatchlist();
+    const data = await readCanonicalWatchlist(env);
     if (Object.keys(data).length > 0) {
       watchlistCache = {
         key,
@@ -2514,9 +2520,9 @@ function lookupLiveryName(liveries, registration, today = new Date().toISOString
   return name;
 }
 
-async function readCanonicalWatchlist() {
+async function readCanonicalWatchlist(env = {}) {
   const url = `https://raw.githubusercontent.com/${DEFAULT_GITHUB_REPO}/main/watchlist.json`;
-  const data = await fetchJson(url, 5000);
+  const data = await fetchJson(url, 5000, {}, env);
   return data && typeof data === "object" && !Array.isArray(data) ? data : {};
 }
 
@@ -2545,7 +2551,7 @@ async function readWatchlistForDisplay(env, { immediate = false, ctx = null } = 
   const apiRead = readWatchlist(env).then(({ data }) => data);
   const rawRead = (async () => {
     const url = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/watchlist.json`;
-    const data = await fetchJson(url, 1800);
+    const data = await fetchJson(url, 1800, {}, env);
     if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length === 0) {
       throw new Error("raw watchlist unavailable");
     }
@@ -2704,8 +2710,8 @@ async function lookupIcao24(registration, env = {}) {
   return null;
 }
 
-async function lookupAircraftType(icao24) {
-  const data = await fetchJson(`https://hexdb.io/api/v1/aircraft/${icao24}`, 1200);
+async function lookupAircraftType(icao24, env = {}) {
+  const data = await fetchJson(`https://hexdb.io/api/v1/aircraft/${icao24}`, 1200, {}, env);
   if (!data) return null;
   const maker = data.Manufacturer || "";
   const type = data.Type || data.ICAOTypeCode || "";
@@ -2774,7 +2780,7 @@ async function lookupAircraftDetails(icao24, env = {}) {
     firstFlightYear = firstYear(aero.firstFlightDate, aero.deliveryDate);
     registration = registration || aero.reg || aero.registration || null;
   }
-  const wikidataYear = manufactureYear || firstFlightYear ? null : await lookupWikidataAircraftYear(registration);
+  const wikidataYear = manufactureYear || firstFlightYear ? null : await lookupWikidataAircraftYear(registration, env);
   return {
     type: (
       `${data.Manufacturer || ""} ${data.Type || data.ICAOTypeCode || ""}`.trim()
@@ -2816,12 +2822,12 @@ function firstYear(...values) {
   return null;
 }
 
-async function lookupWikidataAircraftYear(registration) {
+async function lookupWikidataAircraftYear(registration, env = {}) {
   if (!registration) return null;
   const search = await fetchJson(
     "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&language=en&limit=3&search="
       + encodeURIComponent(registration),
-    3500,
+    3500, {}, env,
   );
   const exact = (search?.search || []).find((item) =>
     String(item.label || "").toUpperCase() === String(registration).toUpperCase()
@@ -2830,7 +2836,7 @@ async function lookupWikidataAircraftYear(registration) {
   if (!exact?.id) return null;
   const entityData = await fetchJson(
     `https://www.wikidata.org/wiki/Special:EntityData/${exact.id}.json`,
-    3500,
+    3500, {}, env,
   );
   const claims = entityData?.entities?.[exact.id]?.claims || {};
   // P606=初飛行、P571=開始日。製造年が無い場合の近似値として使う。
@@ -2855,9 +2861,9 @@ function callsignCandidates(text) {
   return [...new Set(out.filter(Boolean))];
 }
 
-async function adsbLookup(kind, value) {
+async function adsbLookup(kind, value, env = {}) {
   const results = await Promise.all(
-    ADSB_API_BASES.map((base) => fetchJson(`${base}/v2/${kind}/${encodeURIComponent(value)}`)),
+    ADSB_API_BASES.map((base) => fetchJson(`${base}/v2/${kind}/${encodeURIComponent(value)}`, 4000, {}, env)),
   );
   const data = results.find((item) => item && Array.isArray(item.ac) && item.ac.length > 0);
   return data ? data.ac : [];

@@ -54,6 +54,19 @@ assert.equal(data.worker.providers[0].attempts, 2);
 assert.equal(data.worker.providers[0].success, 1);
 assert.equal(data.worker.providers[0].limited, 1);
 assert.equal(data.worker.providers[0].cache_hits, 1);
+const actionBody = JSON.stringify({run_id:"111-1", providers:{"GitHub":{attempts:3,success:2,errors:1,limited:0,duration:0.3,last_status:"500",last_at:Date.now()/1000}}});
+const actionSignature = createHmac("sha256", env.DISCORD_BOT_TOKEN)
+  .update(`aircraft-admin-action:v1\n${stamp}\n${createHash("sha256").update(actionBody).digest("hex")}`).digest("hex");
+for (let attempt = 0; attempt < 2; attempt++) {
+  const actionResponse = await handleAdminRequest(new Request(root + "/internal/admin-action-usage", {
+    method: "POST", body: actionBody, headers: { "X-Snapshot-Time": stamp, "X-Snapshot-Signature": actionSignature },
+  }), env, "/internal/admin-action-usage", "test");
+  assert.equal(actionResponse.status, 204);
+}
+const updated = await handleAdminRequest(new Request(root + "/admin/api/status", {
+  headers: { Authorization: "Bearer " + token },
+}), env, "/admin/api/status", "test");
+assert.equal((await updated.json()).actions.providers[0].attempts, 3);
 const query = new URLSearchParams({ direction: "Both", offsetMinutes: "0", durationMinutes: "180" });
 const endpoint = "https://aerodatabox.p.rapidapi.com/flights/airports/iata/NRT";
 const cache = await cachedAirportResponse(env, endpoint, query);

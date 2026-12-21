@@ -1,6 +1,6 @@
 import unittest
 
-from equipment_alerts import add_rule, aircraft_matches, empty_store, normalize_equipment, track_flight_operation
+from equipment_alerts import add_rule, aircraft_matches, empty_store, normalize_equipment, track_flight_operation, parse_monitor_expiry, rule_expired
 
 
 class EquipmentAlertsTest(unittest.TestCase):
@@ -50,6 +50,16 @@ class EquipmentAlertsTest(unittest.TestCase):
         first = track_flight_operation(operations, aircraft, now)[0]
         second = track_flight_operation(operations, aircraft, now + 18 * 3600)[0]
         self.assertEqual(first, second)
+
+    def test_temporary_monitoring_expires_at_requested_time(self):
+        now = 1800000000
+        expires_at = parse_monitor_expiry("24h", now)
+        self.assertEqual(expires_at, now + 86400)
+        self.assertFalse(rule_expired({"expires_at": expires_at}, now))
+        self.assertTrue(rule_expired({"expires_at": expires_at}, now + 86400))
+        self.assertIsNone(parse_monitor_expiry("", now))
+        with self.assertRaises(ValueError):
+            parse_monitor_expiry("999d", now)
 
 
 if __name__ == "__main__":
