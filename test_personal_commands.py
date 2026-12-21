@@ -182,7 +182,10 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buttons["ヘルプ"], "menu|category-other")
         self.assertEqual(buttons["最新位置へ移動"], "menu|refresh")
         self.assertEqual(buttons["管理者専用の設定"], "menu|admin")
-        self.assertEqual(len(buttons), 5)
+        self.assertEqual(buttons["管理サイトを開く"], "admin|status")
+        self.assertEqual(len(buttons), 6)
+        self.assertEqual([button.label for button in view.children if button.row == 1],
+                         ["管理者専用の設定", "管理サイトを開く"])
 
     def test_personal_region_aliases_and_rule_count(self):
         self.assertEqual(discord_bot.normalize_personal_region("九州"), "kyushu")

@@ -27,7 +27,7 @@ const METRICS_ENV = Symbol("metrics-env");
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-21-admin-dashboard-v25";
+const WORKER_BUILD = "2026-12-21-admin-dashboard-v26";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -1004,7 +1004,13 @@ function cmdMenu() {
           { type: 2, style: 1, custom_id: "menu|category-watchlist", emoji: { name: "📋" }, label: "登録・一覧" },
           { type: 2, style: 2, custom_id: "menu|category-other", emoji: { name: "📖" }, label: "ヘルプ" },
           { type: 2, style: 2, custom_id: "menu|refresh", emoji: { name: "🔄" }, label: "最新位置へ移動" },
+        ],
+      },
+      {
+        type: 1,
+        components: [
           { type: 2, style: 4, custom_id: "menu|admin", emoji: { name: "⚙️" }, label: "管理者専用の設定" },
+          { type: 2, style: 3, custom_id: "admin|status", emoji: { name: "📊" }, label: "管理サイトを開く" },
         ],
       },
     ],
@@ -1122,7 +1128,6 @@ function adminPanel() {
           { value: "list", label: "登録機を見る", description: "watchlistを表示", emoji: { name: "📋" } },
           { value: "special-list", label: "SPECIAL機を見る", description: "現在SPECIALの機体を表示", emoji: { name: "🔎" } },
           { value: "watchlist-status", label: "watchlist同期", description: "GitHub版とMac版の同期状態を確認", emoji: { name: "🔄" } },
-          { value: "status", label: "管理サイトを開く", description: "API使用量・障害・通知状況を確認", emoji: { name: "🟢" } },
           { value: "help", label: "管理機能の説明", description: "各操作の説明を表示", emoji: { name: "📖" } },
         ] },
       ] },
@@ -1172,7 +1177,7 @@ async function handleAdminButton(interaction, env, ctx) {
       "📋 **登録機を見る**：watchlistを表示します。\n" +
       "🔎 **SPECIAL機を見る**：現在SPECIALの機体を表示します。\n" +
       "🔄 **watchlist同期**：GitHub版とMac版の件数・同期時刻・バックアップ状態を管理者DMへ送ります。\n" +
-      "🟢 **管理サイトを開く**：API使用量と実際の稼働状況を表示します。\n" +
+      "📊 **管理サイトを開く**：一般コマンドのメインメニューからAPI使用量と実際の稼働状況を確認できます。\n" +
       "📖 **ボタンの説明**：この案内を表示します。"
     } });
   }

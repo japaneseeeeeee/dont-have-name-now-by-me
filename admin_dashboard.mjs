@@ -22,7 +22,7 @@ h1{font-size:27px;letter-spacing:-.02em;margin:0 0 8px}.subtitle{color:var(--mut
 @media(max-width:440px){.header-inner{padding:12px}.brand-mark{width:30px;height:30px}.brand{font-size:13px}.toolbar{gap:5px}main{padding-top:22px}.title-row{align-items:flex-start;flex-wrap:wrap;gap:10px}.cards{gap:9px}.card{padding:13px}.number{font-size:26px}.number.compact{font-size:18px}.panel-header,.panel-body{padding:14px}.subtitle{font-size:12px}.chart{gap:8px}}
 </style></head>
 <body><header><div class="header-inner"><div class="brand"><div class="brand-mark">✈</div><div>Flight Alert<small>OPERATIONS CONTROL</small></div></div><div class="toolbar"><span id="header-time" class="time">—</span><button id="refresh" hidden>↻ 更新</button><button id="logout" hidden>退出</button></div></div></header>
-<main id="auth" class="auth"><h1>管理者ダッシュボード</h1><p>Discordの管理者メニューから「管理サイトを開く」を選択してください。認証リンクは1時間有効です。</p><p id="auth-error" class="warn" hidden></p><div class="steps">一般コマンド → 管理者専用の設定 → 確認・ヘルプ → 管理サイトを開く</div></main>
+<main id="auth" class="auth"><h1>管理者ダッシュボード</h1><p>Discordの一般コマンドから「管理サイトを開く」を選択してください。認証リンクは1時間有効です。</p><p id="auth-error" class="warn" hidden></p><div class="steps">一般コマンド → 管理サイトを開く</div></main>
 <main id="dashboard" hidden>
 <div class="title-row"><div><h1>システムの稼働状況</h1><p class="subtitle">通知処理・API使用量・監視ルールの状態 ／ 計測導入後の実測</p></div><div class="pill" id="health"><span class="dot"></span><span>確認中</span></div></div>
 <div id="notice" class="notice" hidden></div>

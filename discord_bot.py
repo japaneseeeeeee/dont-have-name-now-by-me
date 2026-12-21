@@ -2752,8 +2752,10 @@ class GeneralMenuView(discord.ui.View):
     async def help(self, interaction, button): pass
     @discord.ui.button(label="最新位置へ移動", emoji="🔄", style=discord.ButtonStyle.secondary, custom_id="menu|refresh", row=0)
     async def refresh(self, interaction, button): pass
-    @discord.ui.button(label="管理者専用の設定", emoji="⚙️", style=discord.ButtonStyle.danger, custom_id="menu|admin", row=0)
+    @discord.ui.button(label="管理者専用の設定", emoji="⚙️", style=discord.ButtonStyle.danger, custom_id="menu|admin", row=1)
     async def admin(self, interaction, button): pass
+    @discord.ui.button(label="管理サイトを開く", emoji="📊", style=discord.ButtonStyle.success, custom_id="admin|status", row=1)
+    async def admin_site(self, interaction, button): pass
 
 
 async def refresh_general_menu_panel():

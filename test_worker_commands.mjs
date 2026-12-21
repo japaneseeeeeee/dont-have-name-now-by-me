@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { createHmac } from "node:crypto";
+import { verifyAdminSession } from "./admin_store.mjs";
 
 let source = await fs.readFile(new URL("./worker.js", import.meta.url), "utf8");
 const bundledWatchlist = JSON.parse(await fs.readFile(new URL("./watchlist.json", import.meta.url), "utf8"));
@@ -764,7 +765,9 @@ assert.match(JSON.stringify(menu.components), /検索・運航情報/);
 assert.match(JSON.stringify(menu.components), /登録・一覧/);
 assert.match(JSON.stringify(menu.components), /最新位置へ移動/);
 assert.match(JSON.stringify(menu.components), /menu\|refresh/);
-assert.equal(menu.components.flatMap((row) => row.components).length, 5);
+assert.equal(menu.components.flatMap((row) => row.components).length, 6);
+assert.deepEqual(menu.components[1].components.map(button => button.custom_id), ["menu|admin", "admin|status"]);
+assert.equal(menu.components[1].components[1].label, "管理サイトを開く");
 assert.doesNotMatch(JSON.stringify(menu.components), /空港の発着予定/);
 assert.doesNotMatch(JSON.stringify(menu.components), /登録機を機種で検索/);
 assert.doesNotMatch(JSON.stringify(menu.components), /日付を指定して発着を見る/);
@@ -773,6 +776,22 @@ assert.match(worker.adminPanel().content, /管理画面/);
 assert.match(JSON.stringify(worker.adminPanel().components), /watchlist同期/);
 assert.equal(worker.adminPanel().components.length, 2);
 assert.ok(worker.adminPanel().components.every((row) => row.components[0].type === 3));
+assert.doesNotMatch(JSON.stringify(worker.adminPanel().components), /管理サイトを開く/);
+const adminSiteEnv = { DISCORD_BOT_TOKEN: "test-admin-site-signing-token" };
+const adminSiteInteraction = { member: { permissions: "8" }, data: { custom_id: "admin|status" } };
+const adminSitePayload = await (await worker.handleAdminButton(adminSiteInteraction, adminSiteEnv, {})).json();
+assert.equal(adminSitePayload.type, 4);
+assert.equal(adminSitePayload.data.flags, 64);
+const adminSiteLink = new URL(adminSitePayload.data.components[0].components[0].url);
+assert.equal(adminSiteLink.pathname, "/admin");
+assert.equal(await verifyAdminSession(adminSiteEnv, new URLSearchParams(adminSiteLink.hash.slice(1)).get("access")), true);
+const blockedAdminSite = await (await worker.handleAdminButton({ ...adminSiteInteraction, member: { permissions: "0" } }, adminSiteEnv, {})).json();
+assert.equal(blockedAdminSite.data.flags, 64);
+assert.match(blockedAdminSite.data.content, /管理者だけ/);
+assert.equal(blockedAdminSite.data.components, undefined);
+// 古い管理画面で表示された選択肢からも認証リンクを発行できる。
+const oldAdminSite = await (await worker.handleAdminButton({ ...adminSiteInteraction, data: { custom_id: "admin|select-view", values: ["status"] } }, adminSiteEnv, {})).json();
+assert.equal(oldAdminSite.data.components[0].components[0].style, 5);
 const syncStatusResponse = await worker.handleAdminButton({
   member: { permissions: "8", user: { id: "123456789" } },
   data: { custom_id: "admin|select-view", values: ["watchlist-status"] },
@@ -815,7 +834,7 @@ assert.deepEqual(watchlistAirportCommand.data.options, [
   { name: "airport", value: "NRT" },
   { name: "watchlist_only", value: true },
 ]);
-assert.equal(worker.WORKER_BUILD, "2026-12-21-admin-dashboard-v25");
+assert.equal(worker.WORKER_BUILD, "2026-12-21-admin-dashboard-v26");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
 const kansaiIataPath = "/internal/destination-arrivals/kix";
