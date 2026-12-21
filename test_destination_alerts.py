@@ -49,6 +49,12 @@ class DestinationAlertTests(unittest.TestCase):
         self.assertFalse(observe_candidate(pending, "flight-a", now=1000))
         self.assertFalse(observe_candidate(pending, "flight-a", now=1400))
 
+    def test_repeated_same_position_is_not_two_confirmations(self):
+        pending = {}
+        self.assertFalse(observe_candidate(pending, "flight-a", now=1000, position_time=995))
+        self.assertFalse(observe_candidate(pending, "flight-a", now=1120, position_time=995))
+        self.assertTrue(observe_candidate(pending, "flight-a", now=1240, position_time=1235))
+
     def test_old_or_invalid_pending_candidates_are_removed(self):
         pending = {
             "recent": {"count": 1, "last_seen": 1000},

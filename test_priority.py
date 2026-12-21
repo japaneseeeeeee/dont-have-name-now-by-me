@@ -320,6 +320,41 @@ class PriorityTests(unittest.TestCase):
         )
         self.assertFalse(observations["abc123"]["data_fresh"])
 
+    def test_old_position_with_fresh_contact_is_rejected_for_all_notifications(self):
+        now = 1800000000
+        old = ["abc123", "ANA1", None, now - 900, now - 5, 139.8, 35.5, 1000, False, 100, 90, 0]
+        missing = [*old]
+        missing[3] = now - 5
+        missing[5] = None
+        fresh = [*old]
+        fresh[3] = now - 5
+        entry = {"label": "JA0001", "type": "B77W"}
+        watchlist = {"abc123": entry}
+        settings = {"123": {"aircraft": watchlist}}
+        self.assertEqual(monitor.fresh_position_states([old, missing, fresh], now), [fresh])
+        self.assertEqual(monitor.find_new_region_detections([old], watchlist, {}, now)[0], [])
+        self.assertEqual(monitor.find_new_area_detections([missing], watchlist, {}, now, "japan_outer")[0], [])
+        self.assertEqual(monitor.find_personal_special_events([old], settings, {}, now)[0], [])
+        observations, states = monitor.update_flight_context_state([old], {"abc123"}, {}, now)
+        self.assertFalse(observations["abc123"]["data_fresh"])
+        self.assertEqual(states, {})
+
+    def test_confirmed_region_exit_allows_reentry_without_twenty_minute_delay(self):
+        now = 1800000000
+        inside = ["abc123", "ANA1", None, now, now, 139.0, 35.5, 1000, False, 100, 90, 0]
+        outside = [*inside]
+        outside[3] = outside[4] = now + 300
+        outside[5] = 137.9
+        reentry = [*inside]
+        reentry[3] = reentry[4] = now + 600
+        settings = {"123": {"region_alerts": {"abc123": {"label": "JA0001", "regions": ["kanto"]}}}}
+        first, state = monitor.find_personal_special_events([inside], settings, {}, now)
+        self.assertEqual(len(first), 1)
+        _, missing_state = monitor.find_personal_special_events([], settings, state, now + 300)
+        self.assertEqual(monitor.find_personal_special_events([reentry], settings, missing_state, now + 600)[0], [])
+        _, outside_state = monitor.find_personal_special_events([outside], settings, state, now + 300)
+        self.assertEqual(len(monitor.find_personal_special_events([reentry], settings, outside_state, now + 600)[0]), 1)
+
     def test_missing_callsign_does_not_erase_previous_callsign(self):
         previous = {
             "abc123": {

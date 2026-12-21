@@ -123,12 +123,11 @@ def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airpo
         same_aircraft = bool((reg and reg == live_reg) or (icao24 and icao24 == live_hex))
         same_flight = bool(live_flight and live_flight in {atc, number})
         if not same_flight:
-            if not same_aircraft or status not in {"DEPARTED", "ENROUTE", "APPROACHING"}:
-                continue
+            continue
         eta = _arrival_time(arrival, airport.get("country"))
         if arrived:
             actual = _arrival_time(arrival, airport.get("country"), ("runwayTime", "actualTime"))
-            observed = aircraft.get("_monitor_last_contact")
+            observed = aircraft.get("_position_observed_at", aircraft.get("_monitor_last_contact"))
             if (not same_flight or not same_aircraft or actual is None
                     or not isinstance(observed, (int, float))
                     or not now - RECENT_ARRIVAL_SECONDS <= actual <= now
@@ -153,6 +152,7 @@ def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airpo
             "flight_iata": flight,
             "arrivals_source": True,
             "scheduled_arrival": eta,
+            "planned_arrival": _arrival_time(arrival, airport.get("country"), ("scheduledTime",)),
             "matched_flight_and_aircraft": same_flight and same_aircraft,
         }
         if arrived:
@@ -191,7 +191,7 @@ def prune_notified(notified, now=None):
     return cleaned
 
 
-def observe_candidate(pending, fingerprint, now=None):
+def observe_candidate(pending, fingerprint, now=None, position_time=None):
     """同じ便・経路が連続して確認できた回数を保存し、通知可能ならTrueを返す。"""
     now = time.time() if now is None else float(now)
     previous = (pending or {}).get(fingerprint)
@@ -202,8 +202,15 @@ def observe_candidate(pending, fingerprint, now=None):
     except (AttributeError, TypeError, ValueError):
         continuous = False
         previous_count = 0
+    previous_position = (previous or {}).get("position_time") if isinstance(previous, dict) else None
+    if (continuous and isinstance(position_time, (int, float))
+            and isinstance(previous_position, (int, float))
+            and position_time <= previous_position + 1):
+        return False
     count = previous_count + 1 if continuous else 1
     pending[fingerprint] = {"count": count, "last_seen": now}
+    if isinstance(position_time, (int, float)):
+        pending[fingerprint]["position_time"] = position_time
     return count >= CONFIRMATIONS_REQUIRED
 
 
@@ -218,6 +225,8 @@ def prune_pending(pending, now=None):
                     "count": max(1, int(value.get("count", 1))),
                     "last_seen": float(value["last_seen"]),
                 }
+                if isinstance(value.get("position_time"), (int, float)):
+                    cleaned[key]["position_time"] = float(value["position_time"])
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
     return cleaned

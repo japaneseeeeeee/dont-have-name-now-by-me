@@ -404,6 +404,36 @@ def save_notified(notified):
     save_shared_json(STATE_PATH, notified)
 
 
+def valid_position(aircraft, now, *, require_timestamp=False):
+    """位置受信時刻と座標が通知に使えることを確認する。"""
+    if not isinstance(aircraft, (list, tuple)) or len(aircraft) < 12:
+        return False
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", str(aircraft[0] or "").strip()):
+        return False
+    lon, lat = aircraft[5], aircraft[6]
+    if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (lat, lon)):
+        return False
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return False
+    position_time = aircraft[3]
+    if position_time is None:
+        return not require_timestamp
+    return isinstance(position_time, (int, float)) and -30 <= now - position_time <= FLIGHT_DATA_STALE_SECONDS
+
+
+def fresh_position_states(states, now):
+    """OpenSky応答内の有効な最新位置だけを、機体ごとに一つ選ぶ。"""
+    freshest = {}
+    for aircraft in states:
+        if not valid_position(aircraft, now, require_timestamp=True):
+            continue
+        icao24 = str(aircraft[0]).lower()
+        previous = freshest.get(icao24)
+        if previous is None or aircraft[3] > previous[3]:
+            freshest[icao24] = aircraft
+    return list(freshest.values())
+
+
 def find_new_detections(states, watchlist, notified, now):
     """範囲内の機体から、今回通知すべきものを選ぶ。
 
@@ -420,6 +450,8 @@ def find_new_detections(states, watchlist, notified, now):
     to_notify = []
 
     for aircraft in states:
+        if not valid_position(aircraft, now):
+            continue
         icao24 = (aircraft[0] or "").strip().lower()
         if icao24 not in watchlist:
             continue
@@ -448,6 +480,8 @@ def find_new_region_detections(states, watchlist, notified, now, region_by_icao=
     to_notify = []
 
     for aircraft in states:
+        if not valid_position(aircraft, now):
+            continue
         icao24 = (aircraft[0] or "").strip().lower()
         if icao24 not in watchlist:
             continue
@@ -490,6 +524,8 @@ def find_new_area_detections(states, watchlist, notified, now, scope):
     to_notify = []
     prefix = f"{scope}:"
     for aircraft in states:
+        if not valid_position(aircraft, now):
+            continue
         icao24 = (aircraft[0] or "").strip().lower()
         if icao24 not in watchlist:
             continue
@@ -922,7 +958,7 @@ def build_aircraft_index(states):
     aircraft_by_icao = {}
     region_by_icao = {}
     for aircraft in states:
-        if not aircraft or not aircraft[0]:
+        if not isinstance(aircraft, (list, tuple)) or len(aircraft) < 12 or not aircraft[0]:
             continue
         icao24 = str(aircraft[0]).strip().lower()
         aircraft_by_icao[icao24] = aircraft
@@ -976,7 +1012,9 @@ def build_personal_region_subscriptions(active_configs):
 def find_personal_special_events(states, settings, notified, now, watchlist=None):
     """個人登録機を条件に従って検出し、ユーザー別DMイベントを作る。"""
     notified = dict(notified)
-    aircraft_by_icao, region_by_icao = build_aircraft_index(states)
+    aircraft_by_icao, region_by_icao = build_aircraft_index(
+        [aircraft for aircraft in states if valid_position(aircraft, now)]
+    )
     subscriptions, active_configs = build_personal_subscriptions(settings)
     region_subscriptions = build_personal_region_subscriptions(active_configs)
     active_keys = set()
@@ -1041,6 +1079,11 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
         if aircraft is None:
             continue
         region_key = region_by_icao.get(icao24)
+        # 実測で他地域へ出た場合は、20分以内でも次回の進入通知を許可する。
+        # 受信が途切れただけのときは直前の状態を引き継ぐ。
+        for user_id, _, selected_regions in subscribers:
+            for exited_region in selected_regions - {region_key}:
+                notified.pop(f"region:{user_id}:{icao24}:{exited_region}", None)
         if region_key is None:
             continue
         for user_id, entry, selected_regions in subscribers:
@@ -1136,7 +1179,9 @@ def find_personal_special_events(states, settings, notified, now, watchlist=None
 
     notified = {
         key: timestamp for key, timestamp in notified.items()
-        if key in active_keys or now - timestamp < RENOTIFY_SECONDS
+        if key in active_keys or now - timestamp < (
+            FLIGHT_CONTEXT_RETENTION_SECONDS if key.startswith("region:") else RENOTIFY_SECONDS
+        )
     }
     return events, notified
 
@@ -1299,7 +1344,9 @@ def fetch_fallback_callsign(icao24):
                 item for item in (response.json().get("ac") or [])
                 if str(item.get("hex") or "").strip().lower() == key
             ), None)
-            callsign = str((aircraft or {}).get("flight") or (aircraft or {}).get("callsign") or "").strip().upper()
+            if not any(isinstance((aircraft or {}).get(field), (int, float))
+                       and (aircraft or {})[field] > FLIGHT_DATA_STALE_SECONDS for field in ("seen", "seen_pos")):
+                callsign = str((aircraft or {}).get("flight") or (aircraft or {}).get("callsign") or "").strip().upper()
     except (requests.RequestException, ValueError, AttributeError):
         callsign = ""
     lifetime = CALLSIGN_CACHE_SECONDS if callsign else CALLSIGN_NEGATIVE_CACHE_SECONDS
@@ -1515,6 +1562,8 @@ def active_monitor_rules(rules, personal_settings, category):
         config = personal_settings.get(str(rule.get("owner_id"))) or {}
         active = ((config.get("category_enabled") or {}).get(category, config.get("enabled", True))
                   if rule.get("scope") == "personal" else rule.get("enabled", True))
+        if rule.get("scope") == "personal" and float(config.get("muted_until") or 0) > time.time():
+            continue
         if active is not False:
             enabled.append(rule)
     return enabled
@@ -1564,7 +1613,11 @@ def update_flight_context_state(states, tracked_icaos, previous_state, now):
     observations = {}
 
     for aircraft in states:
-        if not aircraft or len(aircraft) < 12:
+        if not valid_position(aircraft, now):
+            if isinstance(aircraft, (list, tuple)) and aircraft:
+                icao24 = str(aircraft[0] or "").strip().lower()
+                if icao24 in tracked_icaos:
+                    observations[icao24] = {"position_consistent": False, "data_fresh": False}
             continue
         icao24 = str(aircraft[0] or "").strip().lower()
         if icao24 not in tracked_icaos:
@@ -1600,6 +1653,7 @@ def update_flight_context_state(states, tracked_icaos, previous_state, now):
                 position_consistent = True
 
         last_contact = aircraft[4]
+        position_time = aircraft[3]
         data_fresh = True
         if isinstance(last_contact, (int, float)):
             data_fresh = -30 <= now - last_contact <= FLIGHT_DATA_STALE_SECONDS
@@ -1638,7 +1692,7 @@ def update_flight_context_state(states, tracked_icaos, previous_state, now):
         observations[icao24] = observation
 
         # 明らかな位置飛びは保存せず、次回も最後の正常位置と比較する。
-        if not position_consistent:
+        if not position_consistent or not data_fresh:
             continue
         next_state[icao24] = {
             "callsign": callsign or previous_callsign,
@@ -1653,6 +1707,7 @@ def update_flight_context_state(states, tracked_icaos, previous_state, now):
             "vertical_rate": aircraft[11],
             "on_ground": on_ground,
             "last_contact": last_contact,
+            "position_time": position_time if isinstance(position_time, (int, float)) else last_contact,
             "last_seen": now,
         }
 
@@ -1879,9 +1934,8 @@ def run_monitor():
         return
 
     data = response.json()
-    states = data.get("states") or []
-    _, region_by_icao = build_aircraft_index(states)
     now = time.time()
+    states = fresh_position_states(data.get("states") or [], now)
 
     # メンバーごとの個人SPECIALを通常通知とは独立して判定し、
     # Botが本人へDMするためのイベントキューへ渡す。
@@ -1899,6 +1953,11 @@ def run_monitor():
     )
     if next_flight_state != previous_flight_state:
         save_shared_json(FLIGHT_CONTEXT_STATE_PATH, next_flight_state)
+    states = [
+        aircraft for aircraft in states
+        if _flight_observations.get(str(aircraft[0]).lower(), {}).get("position_consistent", True)
+    ]
+    _, region_by_icao = build_aircraft_index(states)
     personal_notified = load_shared_json(PERSONAL_SPECIAL_STATE_PATH, {})
     original_personal_notified = personal_notified
     personal_events, personal_notified = find_personal_special_events(

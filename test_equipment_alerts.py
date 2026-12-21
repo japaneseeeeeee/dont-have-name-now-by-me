@@ -1,6 +1,6 @@
 import unittest
 
-from equipment_alerts import add_rule, aircraft_matches, empty_store, normalize_equipment
+from equipment_alerts import add_rule, aircraft_matches, empty_store, normalize_equipment, track_flight_operation
 
 
 class EquipmentAlertsTest(unittest.TestCase):
@@ -28,6 +28,28 @@ class EquipmentAlertsTest(unittest.TestCase):
             self.assertTrue(aircraft_matches({"t": "B748"}, value))
         self.assertTrue(aircraft_matches({"t": "MD11"}, "McDonnell Douglas MD-11F"))
         self.assertFalse(aircraft_matches({"t": "B744"}, "747-8"))
+
+    def test_new_operation_after_landing_and_redeparture_uses_new_token(self):
+        operations = {}
+        now = 1800000000
+        aircraft = {"hex": "abc123", "flight": "KE703", "alt_baro": "ground"}
+        initial, new, _ = track_flight_operation(operations, aircraft, now)
+        self.assertFalse(new)
+        airborne = {**aircraft, "flight": "KAL703", "alt_baro": 30000}
+        self.assertEqual(track_flight_operation(operations, airborne, now + 600)[0], initial)
+        self.assertEqual(track_flight_operation(operations, aircraft, now + 3600)[0], initial)
+        second, new, _ = track_flight_operation(operations, airborne, now + 7200)
+        self.assertTrue(new)
+        self.assertNotEqual(initial, second)
+        self.assertEqual(track_flight_operation(operations, airborne, now + 7300)[0], second)
+
+    def test_long_flight_does_not_reset_only_because_time_passed(self):
+        operations = {}
+        now = 1800000000
+        aircraft = {"hex": "abc123", "flight": "WGN9804", "alt_baro": 36000, "baro_rate": 0}
+        first = track_flight_operation(operations, aircraft, now)[0]
+        second = track_flight_operation(operations, aircraft, now + 18 * 3600)[0]
+        self.assertEqual(first, second)
 
 
 if __name__ == "__main__":

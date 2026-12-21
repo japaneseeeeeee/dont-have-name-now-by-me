@@ -36,6 +36,64 @@ def canonical_callsign(value):
     return IATA_TO_ICAO.get(airline, airline) + str(int(number)) + (suffix or "")
 
 
+def track_flight_operation(operations, aircraft, now, planned_arrival=None):
+    """同じ便名を再使用する別運航を、着陸・離陸や日程の変化から識別する。"""
+    callsign = canonical_callsign(aircraft.get("flight"))
+    icao24 = str(aircraft.get("hex") or "").lower()
+    key = f"{icao24}:{callsign}"
+    stamp = aircraft.get("_position_observed_at")
+    stamp = float(stamp) if isinstance(stamp, (int, float)) else now
+    previous = operations.get(key) or {}
+    old_stamp = float(previous.get("last_seen") or 0)
+    if previous and stamp < old_stamp - 1:
+        return previous["token"], bool(previous.get("new_operation")), False
+    ground = aircraft.get("alt_baro") == "ground"
+    altitude = aircraft.get("alt_baro")
+    airborne = isinstance(altitude, (int, float)) and altitude > 200
+    phase = "ground" if ground else "airborne" if airborne else previous.get("phase", "unknown")
+    old_schedule = previous.get("planned_arrival")
+    schedule_changed = (
+        isinstance(planned_arrival, (int, float)) and isinstance(old_schedule, (int, float))
+        and planned_arrival - old_schedule >= 6 * 3600
+        and (stamp - old_stamp >= 2 * 3600 or (
+            previous.get("phase") == "ground" and previous.get("seen_airborne")
+        ))
+    )
+    took_off_again = (
+        airborne and previous.get("phase") == "ground" and previous.get("seen_airborne")
+        and stamp - float(previous.get("ground_since") or stamp) >= 300
+    )
+    climb = aircraft.get("baro_rate")
+    after_gap = (
+        airborne and stamp - old_stamp >= 6 * 3600
+        and altitude <= 12000 and isinstance(climb, (int, float)) and climb > 200
+    )
+    long_absence = stamp - old_stamp >= 20 * 3600
+    new_operation = bool(previous and (schedule_changed or took_off_again or after_gap or long_absence))
+    if not previous or new_operation:
+        state = {
+            "token": str(int(stamp * 1000)),
+            "last_seen": stamp, "phase": phase, "seen_airborne": airborne,
+            "new_operation": new_operation, "planned_arrival": planned_arrival,
+            "ground_since": stamp if ground else None,
+        }
+    else:
+        state = dict(previous)
+        state.update(last_seen=max(stamp, old_stamp), phase=phase,
+                     seen_airborne=bool(previous.get("seen_airborne") or airborne))
+        if ground and previous.get("phase") != "ground":
+            state["ground_since"] = stamp
+        if planned_arrival is not None:
+            state["planned_arrival"] = planned_arrival
+    changed = state != previous
+    operations[key] = state
+    for old_key, item in list(operations.items()):
+        if old_key != key and now - float(item.get("last_seen") or 0) > 3 * 86400:
+            del operations[old_key]
+            changed = True
+    return state["token"], bool(state.get("new_operation")), changed
+
+
 TYPE_ALIASES = {
     "7478": "B748", "7478I": "B748", "7478F": "B748",
     "B7478": "B748", "B7478I": "B748", "B7478F": "B748",
