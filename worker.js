@@ -28,7 +28,7 @@ const METRICS_ENV = Symbol("metrics-env");
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-22-airlabs-v27";
+const WORKER_BUILD = "2026-12-22-airlabs-v28";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -2219,7 +2219,12 @@ async function handleDestinationArrivals(request, env, path) {
   }
   const params = new URL(request.url).searchParams;
   if (params.get("provider") === "airlabs") {
-    const result = await fetchAirLabsArrivals(env, airport);
+    const airline = String(params.get("airline") || "").toUpperCase();
+    const flight = String(params.get("flight") || "").toUpperCase();
+    if ((airline && !/^[A-Z]{3}$/.test(airline)) || (flight && !/^[A-Z]{3}\d{1,6}[A-Z0-9]{0,4}$/.test(flight))) {
+      return new Response(null, { status: 400, headers: noStore });
+    }
+    const result = await fetchAirLabsArrivals(env, airport, { airline, flight });
     if (result.status !== 200) return new Response(null, { status: result.status, headers: noStore });
     const { status, ...payload } = result;
     return Response.json(payload, { headers: noStore });

@@ -41,7 +41,7 @@ import os
 import re
 import threading
 import time
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -3633,8 +3633,13 @@ def fetch_cached_destination_arrivals(airport_code):
     return payload if isinstance(payload, dict) and isinstance(payload.get("arrivals"), list) else None
 
 
-def fetch_airlabs_destination_arrivals(airport_code):
-    response = fetch_destination_schedule(airport_code, "?provider=airlabs", timeout=40)
+def fetch_airlabs_destination_arrivals(airport_code, *, airline="", flight=""):
+    query = {"provider": "airlabs"}
+    if airline:
+        query["airline"] = airline
+    if flight:
+        query["flight"] = flight
+    response = fetch_destination_schedule(airport_code, "?" + urlencode(query), timeout=40)
     response.raise_for_status()
     payload = response.json()
     if not isinstance(payload, dict) or not isinstance(payload.get("arrivals"), list) or payload.get("source") != "AirLabs":
@@ -3648,19 +3653,36 @@ def saved_destination_rows(store, airport_code, now, source="arrival_snapshots")
     return (snapshot.get("rows") or []) if 0 <= now - fetched_at <= DESTINATION_ARRIVAL_SNAPSHOT_SECONDS else []
 
 
-async def get_airlabs_destination_arrivals(airport, now):
-    """AirLabsは独立した保存データを使い、AeroDataBoxの機材情報を上書きしない。"""
+def saved_airlabs_rows(store, airport_code, now):
+    snapshots = store.get("airlabs_arrival_snapshots") or {}
+    matches = {}
+    for key, snapshot in sorted(snapshots.items(), key=lambda item: item[1].get("fetched_at") or 0):
+        if key != airport_code and not key.startswith(airport_code + "|"):
+            continue
+        for row in saved_destination_rows(store, key, now, "airlabs_arrival_snapshots"):
+            flight = canonical_callsign(row.get("callSign") or row.get("number"))
+            planned = json.dumps((row.get("arrival") or {}).get("scheduledTime"), sort_keys=True)
+            origin = json.dumps((row.get("departure") or {}).get("airport"), sort_keys=True)
+            matches[(flight, planned, origin)] = row
+    return list(matches.values())
+
+
+async def get_airlabs_destination_arrivals(airport, now, *, airline="", flight=""):
+    """空港・航空会社・便名ごとに保存し、無料プランの検索件数制限を補う。"""
     code = airport.get("icao_code") or airport["iata_code"]
+    filters = {key: value for key, value in (("airline", airline), ("flight", flight)) if value}
+    cache_key = code + "".join(f"|{key}:{value}" for key, value in filters.items())
     store = load_locked_json(DESTINATION_ALERTS_PATH, empty_destination_store())
-    saved = (store.get("airlabs_arrival_snapshots") or {}).get(code) or {}
-    cached_rows = saved_destination_rows(store, code, now, "airlabs_arrival_snapshots")
-    expiry = _airlabs_arrivals_cache.get(code, 0)
-    if now < expiry or (saved.get("fetched_at") and 0 <= now - float(saved["fetched_at"]) < 3600):
+    saved = (store.get("airlabs_arrival_snapshots") or {}).get(cache_key) or {}
+    cached_rows = saved_destination_rows(store, cache_key, now, "airlabs_arrival_snapshots")
+    expiry = _airlabs_arrivals_cache.get(cache_key, 0)
+    refresh_seconds = 10800 if airline and not flight else 3600
+    if now < expiry or (saved.get("fetched_at") and 0 <= now - float(saved["fetched_at"]) < refresh_seconds):
         if cached_rows:
             _destination_arrivals_status[code] = "airlabs"
         return cached_rows
     try:
-        result = await asyncio.to_thread(fetch_airlabs_destination_arrivals, airport.get("iata_code") or code)
+        result = await asyncio.to_thread(fetch_airlabs_destination_arrivals, airport.get("iata_code") or code, **filters)
         captured = float(result.get("fetched_at") or now)
         if not 0 <= now + 60 - captured <= 3600:
             raise ValueError("stale AirLabs schedule")
@@ -3670,15 +3692,15 @@ async def get_airlabs_destination_arrivals(airport, now):
         for old_code, item in list(snapshots.items()):
             if now - float(item.get("fetched_at") or 0) > DESTINATION_ARRIVAL_SNAPSHOT_SECONDS:
                 del snapshots[old_code]
-        snapshots[code] = {"fetched_at": captured, "rows": rows, "partial": bool(result.get("partial"))}
+        snapshots[cache_key] = {"fetched_at": captured, "rows": rows, "partial": bool(result.get("partial"))}
         save_locked_json(DESTINATION_ALERTS_PATH, latest)
-        _airlabs_arrivals_cache[code] = now + 3600
+        _airlabs_arrivals_cache[cache_key] = now + refresh_seconds
         _destination_arrivals_status[code] = "airlabs"
         return rows
     except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
         logger.warning("AirLabsの到着予定を取得できません: %s %s", code, status or type(exc).__name__)
-        _airlabs_arrivals_cache[code] = now + (21600 if status == 501 else 1800)
+        _airlabs_arrivals_cache[cache_key] = now + (21600 if status == 501 else 1800)
         return cached_rows
 
 
@@ -3705,7 +3727,7 @@ async def get_destination_arrivals(airport, now):
     if captured and 0 <= now - captured < 3600:
         _destination_arrivals_status[code] = "ok"
         _destination_arrivals_cache[code] = (captured + 3600, stored_rows)
-        return stored_rows + saved_destination_rows(latest, code, now, "airlabs_arrival_snapshots")
+        return stored_rows + saved_airlabs_rows(latest, code, now)
     budget = latest.get("destination_arrival_budget") or latest.get("narita_arrival_budget") or {}
     count = budget.get("count", 0) if budget.get("date") == today_jst else 0
     if count >= DESTINATION_ARRIVAL_DAILY_LIMIT:
@@ -3748,7 +3770,7 @@ async def get_destination_arrivals(airport, now):
     saved[code] = {"fetched_at": now, "rows": rows}
     save_locked_json(DESTINATION_ALERTS_PATH, latest)
     _destination_arrivals_status[code] = "ok"
-    rows = rows + saved_destination_rows(latest, code, now, "airlabs_arrival_snapshots")
+    rows = rows + saved_airlabs_rows(latest, code, now)
     _destination_arrivals_cache[code] = (now + 60 * 60, rows)
     return rows
 
@@ -3774,15 +3796,13 @@ async def find_scheduled_fleet_candidates(rules, candidates, lookup_checks, now)
         snapshot = snapshots.get(code) or {}
         if code not in queried:
             primary = saved_destination_rows(store, code, now)
-            secondary = saved_destination_rows(store, code, now, "airlabs_arrival_snapshots")
+            secondary = saved_airlabs_rows(store, code, now)
             fresh = 0 <= now - float(snapshot.get("fetched_at") or 0) < 3600
             if fresh:
                 queried[code] = primary + secondary
             elif count < DESTINATION_ARRIVAL_DAILY_LIMIT - 2 and not primary:
                 count += 1
                 queried[code] = await get_destination_arrivals(airport, now)
-            elif os.environ.get("AIRCRAFT_METRICS_DISABLED") != "1":
-                queried[code] = primary + await get_airlabs_destination_arrivals(airport, now)
             else:
                 queried[code] = primary + secondary
     checked_flights = {}
@@ -3791,6 +3811,23 @@ async def find_scheduled_fleet_candidates(rules, candidates, lookup_checks, now)
         if not airport:
             continue
         rows = queried.get(airport.get("icao_code") or airport["iata_code"], [])
+        matching_airline = False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            details = row.get("aircraft") or {}
+            if not isinstance(details, dict):
+                continue
+            status = str(row.get("status") or "").lower()
+            callsign = canonical_callsign(row.get("callSign") or row.get("number"))
+            model = details.get("type") or details.get("model") or details.get("icaoType")
+            if (destination_airline(callsign) == rule["airline"]
+                    and status not in {"landed", "arrived", "cancelled", "canceled", "diverted"}
+                    and (not model or normalize_destination_type(model) == normalize_destination_type(rule["type"]))):
+                matching_airline = True
+                break
+        if not matching_airline and os.environ.get("AIRCRAFT_METRICS_DISABLED") != "1":
+            rows = rows + await get_airlabs_destination_arrivals(airport, now, airline=rule["airline"])
         if rows:
             offset = int(now // 120) % len(rows)
             rows = rows[offset:] + rows[:offset]
@@ -3873,7 +3910,7 @@ async def verify_destination_arrival(aircraft, callsign, rules, normal_route, no
         if eta is None:
             continue
         stored = load_locked_json(DESTINATION_ALERTS_PATH, {})
-        rows = saved_destination_rows(stored, code, now) + saved_destination_rows(stored, code, now, "airlabs_arrival_snapshots")
+        rows = saved_destination_rows(stored, code, now) + saved_airlabs_rows(stored, code, now)
         scheduled = match_scheduled_arrival(rows, aircraft, callsign, IATA_TO_ICAO,
                                            airport=airport, now=now, eta_minutes=eta, arrived=arrived)
         agrees_with_route = route_matches_destination(normal_route, airport_code)
@@ -3881,8 +3918,10 @@ async def verify_destination_arrival(aircraft, callsign, rules, normal_route, no
             rows = await get_destination_arrivals(airport, now)
             scheduled = match_scheduled_arrival(rows, aircraft, callsign, IATA_TO_ICAO,
                                                airport=airport, now=now, eta_minutes=eta, arrived=arrived)
-            if not scheduled and not arrived and os.environ.get("AIRCRAFT_METRICS_DISABLED") != "1":
-                secondary = await get_airlabs_destination_arrivals(airport, now)
+            flight = canonical_callsign(callsign)
+            if (not scheduled and not arrived and re.fullmatch(r"[A-Z]{3}\d{1,6}[A-Z0-9]{0,4}", flight)
+                    and os.environ.get("AIRCRAFT_METRICS_DISABLED") != "1"):
+                secondary = await get_airlabs_destination_arrivals(airport, now, flight=flight)
                 if secondary:
                     primary = [row for row in rows if isinstance(row, dict) and row.get("_arrival_provider") != "AirLabs"]
                     scheduled = match_scheduled_arrival(primary + secondary, aircraft, callsign, IATA_TO_ICAO,

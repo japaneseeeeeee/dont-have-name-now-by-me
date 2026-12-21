@@ -675,6 +675,24 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store["arrival_snapshots"]["RJAA"]["rows"], [primary])
         self.assertEqual(self.store["airlabs_arrival_snapshots"]["RJAA"]["rows"], [secondary])
 
+    async def test_airlabs_filters_are_independently_cached_and_available_to_destination_matcher(self):
+        now = datetime(2026, 12, 22, 1, tzinfo=timezone.utc).timestamp()
+        airport = discord_bot.resolve_destination_airport("NRT")
+        row = {"number": "KD9804", "_arrival_provider": "AirLabs"}
+        with (
+            patch.object(discord_bot, "_airlabs_arrivals_cache", {}),
+            patch.object(discord_bot, "fetch_airlabs_destination_arrivals", return_value={
+                "arrivals": [row], "source": "AirLabs", "fetched_at": now,
+            }) as fetch,
+        ):
+            self.assertEqual(await discord_bot.get_airlabs_destination_arrivals(airport, now, airline="WGN"), [row])
+            self.assertEqual(await discord_bot.get_airlabs_destination_arrivals(airport, now + 60, flight="WGN9804"), [row])
+            self.assertEqual(await discord_bot.get_airlabs_destination_arrivals(airport, now + 120, airline="WGN"), [row])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(discord_bot.saved_airlabs_rows(self.store, "RJAA", now + 120), [row])
+        self.assertIn("RJAA|airline:WGN", self.store["airlabs_arrival_snapshots"])
+        self.assertIn("RJAA|flight:WGN9804", self.store["airlabs_arrival_snapshots"])
+
     async def test_airlabs_fallback_after_aerodatabox_error(self):
         now = datetime(2026, 12, 22, 1, tzinfo=timezone.utc).timestamp()
         airport = discord_bot.resolve_destination_airport("KIX")

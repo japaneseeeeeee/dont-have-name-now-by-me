@@ -90,6 +90,14 @@ try {
       return Response.json({ error: { code: "month_limit_exceeded" } });
     }
     assert.equal(url.searchParams.get("arr_iata"), "NRT");
+    if (url.searchParams.get("flight_icao") === "WGN9804") {
+      return Response.json({ request: { has_more: false }, response: [{
+        flight_iata: "KD9804", flight_icao: "WGN9804", dep_iata: "ICN", arr_iata: "NRT", arr_time: "2026-12-22 16:05",
+      }] });
+    }
+    if (url.searchParams.get("airline_icao") === "WGN") {
+      return Response.json({ request: { has_more: false }, response: [] });
+    }
     const rows = Array.from({ length: offset === 0 ? 50 : 1 }, (_, i) => ({
       flight_iata: `KD${1000 + offset + i}`, dep_iata: "ICN", arr_iata: "NRT", arr_time: "2026-12-22 16:05",
     }));
@@ -107,10 +115,15 @@ try {
   assert.equal((await fetchAirLabsArrivals(airlabsEnv, "NRT")).arrivals.length, 51);
   assert.equal(offsets.length, 2);
   assert.equal((await fetchAirLabsArrivals(airlabsEnv, "KIX")).status, 429);
-  for (let i = 3; i < 20; i++) assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, true);
+  const filtered = await fetchAirLabsArrivals(airlabsEnv, "NRT", { flight: "WGN9804" });
+  assert.equal(filtered.arrivals.length, 1);
+  assert.equal(filtered.arrivals[0].callSign, "WGN9804");
+  assert.equal((await fetchAirLabsArrivals(airlabsEnv, "NRT", { airline: "WGN" })).arrivals.length, 0);
+  assert.equal(offsets.length, 5);
+  for (let i = 5; i < 20; i++) assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, true);
   assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, false);
   assert.equal((await fetchAirLabsArrivals(airlabsEnv, "HND")).status, 429);
-  assert.equal(offsets.length, 3);
+  assert.equal(offsets.length, 5);
   const current = await handleAdminRequest(new Request(root + "/admin/api/status", {
     headers: { Authorization: "Bearer " + token },
   }), airlabsEnv, "/admin/api/status", "test");

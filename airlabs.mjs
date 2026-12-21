@@ -79,10 +79,12 @@ async function fetchPage(env, query) {
   }
 }
 
-export async function fetchAirLabsArrivals(env, airport) {
+export async function fetchAirLabsArrivals(env, airport, { airline = "", flight = "" } = {}) {
   if (!env.AIRLABS_API_KEY) return { status: 501 };
   const code = String(airport).toUpperCase();
   const query = new URLSearchParams({ [code.length === 3 ? "arr_iata" : "arr_icao"]: code, limit: String(PAGE_SIZE) });
+  if (airline) query.set("airline_icao", airline);
+  if (flight) query.set("flight_icao", flight);
   // キャッシュキーと保存データにAPIキーを含めない。
   const { key, cached } = await cachedAirportResponse(env, ENDPOINT, query);
   if (cached) {
@@ -98,6 +100,10 @@ export async function fetchAirLabsArrivals(env, airport) {
     const result = await fetchPage(env, pageQuery);
     if (result.status !== 200) {
       if (page === 0) return { status: result.status };
+      partial = true;
+      break;
+    }
+    if (page > 0 && !result.rows.length) {
       partial = true;
       break;
     }
