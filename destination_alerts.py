@@ -11,6 +11,7 @@ CONFIRMATION_MAX_GAP_SECONDS = 5 * 60
 PENDING_RETENTION_SECONDS = 15 * 60
 AIRPORT_RE = re.compile(r"^[A-Z0-9]{3,4}$")
 DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/"
+RECENT_ARRIVAL_SECONDS = 90 * 60
 
 def empty_store():
     return {"next_id": 1, "rules": [], "notified": {}, "pending": {}}
@@ -68,8 +69,8 @@ def _flight_identity(value, iata_to_icao):
     return iata_to_icao.get(airline, airline) + str(int(number)) + (suffix or "")
 
 
-def _arrival_time(movement, country):
-    for key in ("revisedTime", "predictedTime", "scheduledTime"):
+def _arrival_time(movement, country, keys=("revisedTime", "predictedTime", "scheduledTime")):
+    for key in keys:
         value = movement.get(key) or {}
         if not isinstance(value, dict):
             continue
@@ -87,7 +88,7 @@ def _arrival_time(movement, country):
     return None
 
 
-def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airport, now, eta_minutes):
+def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airport, now, eta_minutes, arrived=False):
     """当日の到着予定と飛行中の便を照合し、曖昧な便・機材の矛盾は除外する。"""
     live_flight = _flight_identity(callsign, iata_to_icao)
     live_reg, live_hex = _compact(aircraft.get("r")), _compact(aircraft.get("hex"))
@@ -97,7 +98,9 @@ def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airpo
         if not isinstance(row, dict):
             continue
         status = _compact(row.get("status"))
-        if status in {"CANCELED", "CANCELLED", "DIVERTED", "ARRIVED", "LANDED", "CANCELEDUNCERTAIN"}:
+        if status in {"CANCELED", "CANCELLED", "DIVERTED", "CANCELEDUNCERTAIN"}:
+            continue
+        if arrived != (status in {"ARRIVED", "LANDED"}):
             continue
         details = row.get("aircraft") or {}
         arrival = row.get("arrival") or {}
@@ -123,25 +126,37 @@ def match_scheduled_arrival(arrivals, aircraft, callsign, iata_to_icao, *, airpo
             if not same_aircraft or status not in {"DEPARTED", "ENROUTE", "APPROACHING"}:
                 continue
         eta = _arrival_time(arrival, airport.get("country"))
-        if eta is None or not now - 30 * 60 <= eta <= now + 6 * 3600:
-            continue
-        if abs(eta - (now + eta_minutes * 60)) > 2 * 3600:
+        if arrived:
+            actual = _arrival_time(arrival, airport.get("country"), ("runwayTime", "actualTime"))
+            observed = aircraft.get("_monitor_last_contact")
+            if (not same_flight or not same_aircraft or actual is None
+                    or not isinstance(observed, (int, float))
+                    or not now - RECENT_ARRIVAL_SECONDS <= actual <= now
+                    or abs(actual - observed) > 20 * 60):
+                continue
+        elif (eta is None or not now - 30 * 60 <= eta <= now + 6 * 3600
+                or abs(eta - (now + eta_minutes * 60)) > 2 * 3600):
             continue
         origin = departure.get("airport") or {}
         if not isinstance(origin, dict):
             continue
         origin_iata, origin_icao = _compact(origin.get("iata")), _compact(origin.get("icao"))
-        if not (origin_iata or origin_icao) or {origin_iata, origin_icao}.intersection(destination_codes):
+        if {origin_iata, origin_icao}.intersection(destination_codes):
+            continue
+        if not (origin_iata or origin_icao) and not (same_flight and same_aircraft):
             continue
         flight = _compact(row.get("number")) or _compact(callsign)
         item = {
-            "origin": {"name": origin.get("name"), "iata_code": origin_iata, "icao_code": origin_icao},
+            "origin": {"name": origin.get("name") if origin_iata or origin_icao else "出発地不明",
+                       "iata_code": origin_iata, "icao_code": origin_icao},
             "destination": airport,
             "flight_iata": flight,
             "arrivals_source": True,
             "scheduled_arrival": eta,
             "matched_flight_and_aircraft": same_flight and same_aircraft,
         }
+        if arrived:
+            item["confirmed_arrival"] = actual
         key = (origin_iata or origin_icao, number or atc, eta)
         if key not in matches or item["matched_flight_and_aircraft"]:
             matches[key] = item

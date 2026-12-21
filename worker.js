@@ -23,7 +23,7 @@ const UA = "aircraft-alert-worker/1.0";
 // Bump this marker when the Discord interaction endpoint must be re-published.
 // It is also returned by GET so the deployed revision can be checked without
 // exposing any Discord or Cloudflare secrets.
-const WORKER_BUILD = "2026-12-13-watchlist-airport-schedule-v21";
+const WORKER_BUILD = "2026-12-21-destination-arrival-recovery-v22";
 const DESTINATION_ARRIVALS_PREFIX = "/internal/destination-arrivals/";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_FEEDBACK_SOURCE_CHANNEL_ID = "1554454760038465576";
@@ -2182,7 +2182,7 @@ async function handleDestinationArrivals(request, env, path) {
   }
   if (!env.AERODATABOX_RAPIDAPI_KEY) return new Response(null, { status: 503, headers: noStore });
   const query = airportFidsQuery("Arrival");
-  query.set("offsetMinutes", "-60");
+  query.set("offsetMinutes", "-90");
   query.set("durationMinutes", "720");
   try {
     const codeType = airport.length === 3 ? "iata" : "icao";

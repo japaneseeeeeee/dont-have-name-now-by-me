@@ -814,7 +814,7 @@ assert.deepEqual(watchlistAirportCommand.data.options, [
   { name: "airport", value: "NRT" },
   { name: "watchlist_only", value: true },
 ]);
-assert.equal(worker.WORKER_BUILD, "2026-12-13-watchlist-airport-schedule-v21");
+assert.equal(worker.WORKER_BUILD, "2026-12-21-destination-arrival-recovery-v22");
 const naritaPath = "/internal/destination-arrivals/nrt";
 const naritaUrl = "https://example.com" + naritaPath;
 const kansaiIataPath = "/internal/destination-arrivals/kix";

@@ -377,6 +377,69 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(store["notified"]), 1)
         self.assertEqual(store.get("pending"), {})
 
+    async def test_wgn9804_recovery_from_opensky_with_unknown_origin(self):
+        now = datetime(2026, 12, 21, 4, 33, tzinfo=timezone.utc).timestamp()
+        actual = datetime(2026, 12, 21, 3, 55, tzinfo=timezone.utc)
+        store = discord_bot.empty_destination_store()
+        settings = {"123": {"enabled": False, "category_enabled": {"destination": True}}}
+        context = {"aaf256": {
+            "callsign": "WGN9804", "callsign_abrupt": False,
+            "latitude": 35.7424, "longitude": 140.3914, "altitude": 0,
+            "track": 329.25, "on_ground": False, "last_contact": actual.timestamp() + 32,
+        }}
+        arrival = {
+            "number": "KD 9804", "callSign": "WGN9804", "status": "Arrived",
+            "aircraft": {"reg": "N804SN", "modeS": "AAF256"},
+            "departure": {"airport": {"name": "Unknown"}},
+            "arrival": {"runwayTime": {"utc": actual.isoformat()},
+                        "scheduledTime": {"utc": actual.isoformat()}},
+        }
+        airport = discord_bot.resolve_destination_airport("NRT")
+        recipient = AsyncMock()
+
+        def load(path, default):
+            return {
+                discord_bot.DESTINATION_ALERTS_PATH: store,
+                discord_bot.PERSONAL_SPECIALS_PATH: settings,
+                discord_bot.FLIGHT_CONTEXT_STATE_PATH: context,
+            }.get(path, default)
+
+        with (
+            patch.object(discord_bot, "load_locked_json", side_effect=load),
+            patch.object(discord_bot, "save_locked_json"),
+            patch.object(discord_bot, "adsb_lookup", side_effect=discord_bot.AdsbUnavailableError),
+            patch.object(discord_bot, "fetch_destination_area_aircraft", return_value=[]),
+            patch.object(discord_bot, "monitor_aircraft_metadata", return_value={
+                "aaf256": ("N804SN", "MD11", "MD-11"),
+            }),
+            patch.object(discord_bot, "get_destination_arrivals", AsyncMock(return_value=[arrival])),
+            patch.object(discord_bot.time, "time", return_value=now),
+            patch.object(discord_bot.bot, "is_ready", return_value=True),
+            patch.object(discord_bot.bot, "is_closed", return_value=False),
+            patch.object(discord_bot.bot, "fetch_user", AsyncMock(return_value=recipient)),
+        ):
+            discord_bot.create_personal_fleet_destination_rule(123, "KD", "MD-11", "NRT")
+            rule = store["rules"][0]
+            candidate = discord_bot.monitor_destination_candidates([rule], now)["aaf256"][0]
+            for wrong in (
+                {**arrival, "aircraft": {"reg": "N999SN"}},
+                {**arrival, "aircraft": {}},
+                {**arrival, "status": "Diverted"},
+            ):
+                self.assertIsNone(discord_bot.match_scheduled_arrival(
+                    [wrong], candidate, "WGN9804", discord_bot.IATA_TO_ICAO,
+                    airport=airport, now=now, eta_minutes=0, arrived=True,
+                ))
+            await discord_bot._destination_alert_dispatch_once()
+            recipient.send.assert_awaited_once()
+            embed = recipient.send.await_args.kwargs["embed"]
+            self.assertIn("到着しました", embed.title)
+            self.assertIn("出発地不明", embed.description)
+            self.assertIn("実際の到着（確認）", [field.name for field in embed.fields])
+            await discord_bot._destination_alert_dispatch_once()
+            recipient.send.assert_awaited_once()
+        self.assertEqual(len(store["notified"]), 1)
+
     def test_fleet_destination_registration_normalizes_codes_and_deduplicates(self):
         store = discord_bot.empty_destination_store()
         with patch.object(discord_bot, "load_locked_json", return_value=store):

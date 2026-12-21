@@ -51,7 +51,7 @@ from route_corrections import correct_route
 from lifecycle_review import registrations_in_tar1090, update_retirement_observations
 from equipment_alerts import add_rule, aircraft_matches, empty_store, normalize_equipment
 from destination_alerts import (MAX_RULES as DESTINATION_ALERT_LIMIT, add_rule as add_destination_rule, empty_store as empty_destination_store, event_fingerprint, format_rule_target, observe_candidate as observe_destination_candidate, prune_notified as prune_destination_notified, prune_pending as prune_destination_pending, route_matches_destination, should_notify as should_notify_destination)
-from destination_alerts import DESTINATION_ARRIVALS_PREFIX, airport_codes, match_scheduled_arrival
+from destination_alerts import DESTINATION_ARRIVALS_PREFIX, RECENT_ARRIVAL_SECONDS, airport_codes, match_scheduled_arrival
 from route_validation import route_matches_position
 from watchlist_sync import (
     backup_count,
@@ -116,6 +116,7 @@ PERSONAL_ALERT_ACTIONS_PATH = os.path.join(BASE_DIR, "personal_alert_actions.jso
 LIFECYCLE_REVIEW_STATE_PATH = os.path.join(BASE_DIR, "lifecycle_review_state.json")
 EQUIPMENT_ALERTS_PATH = os.path.join(BASE_DIR, "equipment_alerts.json")
 DESTINATION_ALERTS_PATH = os.path.join(BASE_DIR, "destination_alerts.json")
+FLIGHT_CONTEXT_STATE_PATH = os.path.join(BASE_DIR, "flight_context_state.json")
 HEARTBEAT_INTERVAL = 30                                        # 秒
 RECOVERY_MIN_GAP_SECONDS = int(os.environ.get("RECOVERY_MIN_GAP_SECONDS", "300"))
 CATCHUP_MAX_AGE = timedelta(hours=12)                          # これより古い取りこぼしは処理しない
@@ -180,6 +181,7 @@ DESTINATION_CALLSIGN_CACHE_SECONDS = 90
 _destination_callsign_evidence_cache = {}
 _destination_rule_checks = {}
 _destination_arrivals_cache = {}
+_monitor_aircraft_details = {}
 _destination_airport_cache = (0, {})
 DESTINATION_AIRPORT_DATA_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 DESTINATION_CHECK_LABELS = {
@@ -849,6 +851,8 @@ def format_airport(airport):
     iata = (airport.get("iata_code") or "").upper()
     code = iata or airport.get("icao_code") or "?"
     name = AIRPORT_SHORT_NAMES.get(iata) or airport.get("name") or airport.get("municipality") or ""
+    if code == "?" and name:
+        return name
     return f"{name} ({code})" if name else code
 
 
@@ -2897,7 +2901,9 @@ def _format_eta(minutes, now=None):
 def build_destination_alert_embed(rule, aircraft, route):
     callsign = str(aircraft.get("flight") or "").strip().upper()
     hex_id = str(aircraft.get("hex") or rule["icao24"]).lower()
-    embed = discord.Embed(title=f"✈️ 監視機体が{rule['destination']}へ向かっています", description=f"**{format_airport(route['origin'])} → {format_airport(route['destination'])}**", color=0x5865F2, timestamp=datetime.now(timezone.utc), url=f"https://globe.adsbexchange.com/?icao={hex_id}")
+    arrived = route.get("confirmed_arrival")
+    title = f"🛬 監視機体が{rule['destination']}に到着しました" if arrived else f"✈️ 監視機体が{rule['destination']}へ向かっています"
+    embed = discord.Embed(title=title, description=f"**{format_airport(route['origin'])} → {format_airport(route['destination'])}**", color=0x5865F2, timestamp=datetime.now(timezone.utc), url=f"https://globe.adsbexchange.com/?icao={hex_id}")
     embed.add_field(name="登録記号", value=f"`{aircraft.get('r') or rule.get('registration') or hex_id}`", inline=True)
     if rule.get("airline"):
         embed.add_field(name="通知条件", value=format_rule_target(rule), inline=True)
@@ -2910,7 +2916,10 @@ def build_destination_alert_embed(rule, aircraft, route):
     embed.add_field(name="高度", value=f"{float(altitude):,.0f} ft" if isinstance(altitude, (int, float)) else "取得不可", inline=True)
     distance = _destination_distance_km(aircraft, route)
     embed.add_field(name=f"{rule['destination']}まで", value=f"約{distance:,.0f} km" if distance is not None else "取得不可", inline=True)
-    embed.add_field(name="概算到着", value=_format_eta(_destination_eta_minutes(aircraft, route)), inline=True)
+    if arrived:
+        embed.add_field(name="実際の到着（確認）", value=f"<t:{int(arrived)}:f>", inline=False)
+    else:
+        embed.add_field(name="概算到着", value=_format_eta(_destination_eta_minutes(aircraft, route)), inline=True)
     scheduled_arrival = route.get("scheduled_arrival")
     if route.get("arrivals_source") and scheduled_arrival is not None:
         embed.add_field(
@@ -2918,9 +2927,11 @@ def build_destination_alert_embed(rule, aircraft, route):
             value=f"<t:{int(scheduled_arrival)}:f>",
             inline=False,
         )
-    footer = "現在位置との整合・複数回確認済み｜概算到着は直線距離÷現在速度の目安"
+    footer = "到着後の確認通知｜到着情報と監視データを照合済み" if arrived else "現在位置との整合・複数回確認済み｜概算到着は直線距離÷現在速度の目安"
     if aircraft.get("_destination_source") == "adsb.fi":
         embed.add_field(name="位置データ", value="[adsb.fi](https://adsb.fi/)", inline=False)
+    if aircraft.get("_destination_source") == "OpenSky":
+        embed.add_field(name="位置データ", value="通常監視（OpenSky）", inline=False)
     embed.set_footer(text=footer)
     return embed
 
@@ -3004,6 +3015,95 @@ def destination_airline(callsign):
         return ""
     prefix = operator.group(1)
     return IATA_TO_ICAO.get(prefix, prefix)
+
+
+def monitor_aircraft_metadata(icaos):
+    """OpenSkyにない機種・登録記号をローカル機体DBで補完する。"""
+    missing = set(icaos) - _monitor_aircraft_details.keys()
+    if missing and os.path.exists(TAR1090_DB_PATH):
+        try:
+            with gzip.open(TAR1090_DB_PATH, "rt", encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    parts = line.split(";", 5)
+                    hex_id = parts[0].strip().lower()
+                    if len(parts) < 5 or hex_id not in missing or not parts[2].strip():
+                        continue
+                    _monitor_aircraft_details[hex_id] = (parts[1].strip(), parts[2].strip(), parts[4].strip())
+                    missing.remove(hex_id)
+                    if not missing:
+                        break
+        except (OSError, EOFError):
+            logger.warning("行き先監視のローカル機体DBを読み取れません")
+    if missing and os.path.exists(AIRCRAFT_DB_PATH):
+        try:
+            with open(AIRCRAFT_DB_PATH, encoding="utf-8", errors="replace", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    hex_id = str(row.get("icao24") or "").strip().lower()
+                    if hex_id not in missing or not row.get("typecode"):
+                        continue
+                    _monitor_aircraft_details[hex_id] = (row.get("registration"), row["typecode"], row.get("model"))
+                    missing.remove(hex_id)
+                    if not missing:
+                        break
+        except (OSError, csv.Error):
+            logger.warning("行き先監視のOpenSky機体DBを読み取れません")
+    for hex_id in missing:
+        _monitor_aircraft_details[hex_id] = ("", "", "")
+    return {hex_id: _monitor_aircraft_details[hex_id] for hex_id in icaos}
+
+
+def monitor_destination_candidates(rules, now):
+    """通常監視で取得したOpenSky位置を、個人の行き先確認にも使う。"""
+    context = load_locked_json(FLIGHT_CONTEXT_STATE_PATH, {})
+    if not isinstance(context, dict):
+        return {}
+    possible = {}
+    for icao24, state in context.items():
+        if not HEX6.fullmatch(icao24) or not isinstance(state, dict) or state.get("callsign_abrupt"):
+            continue
+        contact = state.get("last_contact")
+        lat, lon, altitude = state.get("latitude"), state.get("longitude"), state.get("altitude")
+        if not all(isinstance(value, (int, float)) for value in (contact, lat, lon)):
+            continue
+        on_ground = bool(state.get("on_ground")) or (
+            isinstance(altitude, (int, float)) and abs(altitude) <= 60
+        )
+        age = now - contact
+        if not -30 <= age <= (RECENT_ARRIVAL_SECONDS if on_ground else 180):
+            continue
+        callsign = str(state.get("callsign") or "").strip().upper()
+        observed_callsign = state.get("callsign_observed_at")
+        if not on_ground and isinstance(observed_callsign, (int, float)) and now - observed_callsign > 300:
+            callsign = ""
+        airline = destination_airline(callsign)
+        matching = [rule for rule in rules if rule.get("icao24") == icao24
+                    or (airline and rule.get("airline") == airline)]
+        if matching:
+            possible[icao24] = (state, callsign, matching, on_ground)
+    metadata = monitor_aircraft_metadata(possible)
+    candidates = {}
+    for icao24, (state, callsign, rules_for_aircraft, ground) in possible.items():
+        registration, typecode, description = metadata[icao24]
+        rules_for_aircraft = [
+            rule for rule in rules_for_aircraft
+            if not rule.get("airline") or normalize_destination_type(typecode) == rule["type"]
+        ]
+        if not rules_for_aircraft:
+            continue
+        altitude = state.get("altitude")
+        speed = state.get("velocity")
+        vertical_rate = state.get("vertical_rate")
+        aircraft = {
+            "hex": icao24, "r": registration, "t": typecode, "desc": description,
+            "flight": callsign, "lat": state["latitude"], "lon": state["longitude"],
+            "alt_baro": "ground" if ground else altitude / 0.3048 if isinstance(altitude, (int, float)) else None,
+            "gs": speed * 1.943844 if isinstance(speed, (int, float)) else None,
+            "track": state.get("track"),
+            "baro_rate": vertical_rate / 0.00508 if isinstance(vertical_rate, (int, float)) else None,
+            "_monitor_last_contact": state["last_contact"], "_destination_source": "OpenSky",
+        }
+        candidates[icao24] = (aircraft, rules_for_aircraft)
+    return candidates
 
 
 def match_fleet_destination_aircraft(rows, aircraft_type):
@@ -3157,7 +3257,8 @@ async def verify_destination_arrival(aircraft, callsign, rules, normal_route, no
     destinations = {rule.get("destination") for rule in rules if rule.get("destination")}
     if any(route_matches_destination(normal_route, code) for code in destinations):
         return None
-    if not isinstance(aircraft.get("track"), (int, float)):
+    arrived = aircraft.get("alt_baro") == "ground"
+    if not arrived and not isinstance(aircraft.get("track"), (int, float)):
         return None
     candidates = {}
     for code in sorted(destinations):
@@ -3166,16 +3267,16 @@ async def verify_destination_arrival(aircraft, callsign, rules, normal_route, no
             continue
         target = {"destination": airport}
         distance = _destination_distance_km(aircraft, target)
-        if distance is None or not 5 <= distance <= 900:
+        if distance is None or (arrived and distance > 8) or (not arrived and not 5 <= distance <= 900):
             continue
-        eta = _destination_eta_minutes(aircraft, target)
+        eta = 0 if arrived else _destination_eta_minutes(aircraft, target)
         if eta is not None:
             candidates[airport.get("icao_code") or airport["iata_code"]] = (distance, eta, airport)
     matches = []
     for _, eta, airport in sorted(candidates.values(), key=lambda candidate: candidate[0]):
         scheduled = match_scheduled_arrival(
             await get_destination_arrivals(airport, now), aircraft, callsign, IATA_TO_ICAO,
-            airport=airport, now=now, eta_minutes=eta,
+            airport=airport, now=now, eta_minutes=eta, arrived=arrived,
         )
         if scheduled and (not normal_route or scheduled["matched_flight_and_aircraft"]):
             matches.append(scheduled)
@@ -3205,14 +3306,27 @@ async def _destination_alert_dispatch_once():
             continue
         rules_by_icao.setdefault(str(rule.get("icao24") or "").lower(), []).append(rule)
     candidates = await find_fleet_destination_candidates(rules_by_type, area_cache, lookup_checks)
+    monitor_candidates = await asyncio.to_thread(
+        monitor_destination_candidates, [rule for rule in rules if rule["id"] in outcomes], time.time(),
+    )
+    for icao24, (aircraft, local_rules) in monitor_candidates.items():
+        current = candidates.setdefault(icao24, (aircraft, []))
+        if aircraft.get("alt_baro") == "ground" and current[0].get("alt_baro") == "ground":
+            candidates[icao24] = (aircraft, current[1])
+        existing_ids = {rule["id"] for rule in current[1]}
+        current[1].extend(rule for rule in local_rules if rule["id"] not in existing_ids)
+        for rule in local_rules:
+            if rule["id"] not in existing_ids:
+                lookup_checks[rule["id"]] = (True, "area_only")
     for icao24, aircraft_rules in rules_by_icao.items():
         if not HEX6.fullmatch(icao24):
             continue
         if icao24 in candidates:
+            existing_ids = {rule["id"] for rule in candidates[icao24][1]}
             for rule in aircraft_rules:
-                coverage = "area_only" if candidates[icao24][0].get("_destination_source") == "adsb.fi" else None
+                coverage = "area_only" if candidates[icao24][0].get("_destination_source") in {"adsb.fi", "OpenSky"} else None
                 lookup_checks[rule["id"]] = (True, coverage)
-            candidates[icao24][1].extend(aircraft_rules)
+            candidates[icao24][1].extend(rule for rule in aircraft_rules if rule["id"] not in existing_ids)
             continue
         rows = await lookup_destination_aircraft("hex", icao24)
         aircraft = next((row for row in rows or [] if destination_aircraft_hex(row) == icao24), None)
@@ -3242,9 +3356,12 @@ async def _destination_alert_dispatch_once():
                 for rule in aircraft_rules:
                     outcomes[rule["id"]].add("route_unknown")
                 continue
-        if callsign not in route_cache:
-            route_cache[callsign] = await asyncio.to_thread(fetch_route, callsign)
-        route = route_cache[callsign]
+        if aircraft.get("alt_baro") == "ground":
+            route = None
+        else:
+            if callsign not in route_cache:
+                route_cache[callsign] = await asyncio.to_thread(fetch_route, callsign)
+            route = route_cache[callsign]
         normal_route = route if route and destination_route_matches_position(aircraft, route) else None
         route = await verify_destination_arrival(aircraft, callsign, aircraft_rules, normal_route, now) or normal_route
         if not route:
@@ -3262,9 +3379,9 @@ async def _destination_alert_dispatch_once():
         if not matching_rules:
             continue
 
-        if not evidence:
+        if not evidence and not route.get("confirmed_arrival"):
             evidence = await asyncio.to_thread(fetch_destination_callsign_evidence, icao24)
-        if choose_destination_callsign(callsign, evidence) != callsign:
+        if not route.get("confirmed_arrival") and choose_destination_callsign(callsign, evidence) != callsign:
             logger.warning("目的地通知候補のコールサインが提供元間で不一致: %s", icao24)
             for rule in matching_rules:
                 outcomes[rule["id"]].add("route_unknown")
@@ -3274,13 +3391,19 @@ async def _destination_alert_dispatch_once():
         aircraft["flight"] = callsign
         for rule in matching_rules:
             outcome = outcomes[rule["id"]]
-            fingerprint = event_fingerprint(rule, aircraft, route)
-            if not should_notify_destination(notified, fingerprint, now):
+            legacy_fingerprint = event_fingerprint(rule, aircraft, route)
+            # 同じ便が別の情報源に切り替わっても到着後に二重通知しない。
+            canonical_aircraft = {**aircraft, "flight": (callsign_candidates(callsign) or [callsign])[0]}
+            fingerprint = event_fingerprint(rule, canonical_aircraft, {
+                "origin": {}, "destination": {"iata_code": rule["destination"]},
+            })
+            if (not should_notify_destination(notified, fingerprint, now)
+                    or not should_notify_destination(notified, legacy_fingerprint, now)):
                 outcome.add("notified")
                 pending.pop(fingerprint, None)
                 continue
             seen_candidates.add(fingerprint)
-            if not observe_destination_candidate(pending, fingerprint, now):
+            if not route.get("confirmed_arrival") and not observe_destination_candidate(pending, fingerprint, now):
                 outcome.add("confirming")
                 changed = True
                 continue

@@ -134,6 +134,7 @@ SYSTEM_ALERT_STATE_PATH = os.path.join(BASE_DIR, "system_alert_state.json")
 WATCHLIST_FETCH_HEALTH_PATH = os.path.join(BASE_DIR, "watchlist_fetch_health.json")
 RECOVERY_PENDING_PATH = os.path.join(BASE_DIR, "recovery_pending.json")
 FLIGHT_CONTEXT_STATE_PATH = os.path.join(BASE_DIR, "flight_context_state.json")
+DESTINATION_ALERTS_PATH = os.path.join(BASE_DIR, "destination_alerts.json")
 PHOTO_CACHE_PATH = os.path.join(BASE_DIR, "photo_cache.json")
 SYSTEM_ALERT_COOLDOWN = 6 * 60 * 60
 WATCHLIST_FETCH_FAILURE_THRESHOLD = 3
@@ -1518,6 +1519,31 @@ def _tracked_icaos(watchlist, personal_settings):
     return {value for value in tracked if re.fullmatch(r"[0-9a-f]{6}", value)}
 
 
+def destination_context_icaos(states, rules, personal_settings):
+    """行き先監視の対象も、通常のOpenSky観測から共有する。"""
+    enabled = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        config = personal_settings.get(str(rule.get("owner_id"))) or {}
+        active = ((config.get("category_enabled") or {}).get("destination", config.get("enabled", True))
+                  if rule.get("scope") == "personal" else rule.get("enabled", True))
+        if active is not False:
+            enabled.append(rule)
+    tracked = {rule.get("icao24") for rule in enabled if rule.get("icao24")}
+    airlines = {rule.get("airline") for rule in enabled if rule.get("airline")}
+    aliases = {**PERSONAL_AIRLINE_ALIASES, "KD": "WGN", "FX": "FDX", "5X": "UPS",
+               "KZ": "NCA", "CV": "CLX", "5Y": "GTI", "K4": "CKS"}
+    for aircraft in states:
+        if not isinstance(aircraft, (list, tuple)) or len(aircraft) < 2:
+            continue
+        callsign = str(aircraft[1] or "").strip().upper()
+        match = re.match(r"^([A-Z]{3}|[A-Z0-9]{2})\d", callsign)
+        if match and aliases.get(match.group(1), match.group(1)) in airlines:
+            tracked.add(str(aircraft[0] or "").lower())
+    return {value for value in tracked if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{6}", value)}
+
+
 def update_flight_context_state(states, tracked_icaos, previous_state, now):
     """直前観測との連続性を確認し、次回へ渡す小さな状態を作る。"""
     previous_state = previous_state if isinstance(previous_state, dict) else {}
@@ -1612,12 +1638,15 @@ def update_flight_context_state(states, tracked_icaos, previous_state, now):
             continue
         next_state[icao24] = {
             "callsign": callsign or previous_callsign,
+            "callsign_observed_at": now if callsign else (previous or {}).get("callsign_observed_at"),
             "consecutive": consecutive,
             "callsign_abrupt": callsign_abrupt,
             "latitude": lat,
             "longitude": lon,
             "altitude": aircraft[7],
+            "velocity": aircraft[9],
             "track": aircraft[10],
+            "vertical_rate": aircraft[11],
             "on_ground": on_ground,
             "last_contact": last_contact,
             "last_seen": now,
@@ -1851,10 +1880,12 @@ def run_monitor():
     # メンバーごとの個人SPECIALを通常通知とは独立して判定し、
     # Botが本人へDMするためのイベントキューへ渡す。
     personal_settings = load_shared_json(PERSONAL_SPECIALS_PATH, {})
+    destination_rules = load_shared_json(DESTINATION_ALERTS_PATH, {}).get("rules") or []
     previous_flight_state = load_shared_json(FLIGHT_CONTEXT_STATE_PATH, {})
     _flight_observations, next_flight_state = update_flight_context_state(
         states,
-        _tracked_icaos(watchlist, personal_settings),
+        _tracked_icaos(watchlist, personal_settings)
+        | destination_context_icaos(states, destination_rules, personal_settings),
         previous_flight_state,
         now,
     )
