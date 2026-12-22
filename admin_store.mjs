@@ -8,6 +8,7 @@ const ROOT = "https://aircraft-alert.rwy-jp.workers.dev";
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const DAY = 86400000;
 const AIRLABS_DAILY_LIMIT = 20;
+const AIRLABS_DISCOVERY_LIMIT = 16;
 
 function dateJst(stamp = Date.now()) {
   return new Date(stamp + 9 * 3600000).toISOString().slice(0, 10);
@@ -67,8 +68,8 @@ async function safeStoreRequest(env, path, method = "GET", data) {
   }
 }
 
-export async function reserveAirLabsRequest(env) {
-  return safeStoreRequest(env, "/airlabs-budget", "POST");
+export async function reserveAirLabsRequest(env, priority = false) {
+  return safeStoreRequest(env, "/airlabs-budget", "POST", { priority });
 }
 
 export async function recordWorkerRequest(env, service, status, elapsed = 0) {
@@ -168,10 +169,12 @@ export class AdminStatusStore {
     const now = Date.now();
     if (pathname === "/airlabs-budget" && request.method === "POST") {
       const date = dateJst(now);
+      const { priority } = await request.json();
       const result = await this.storage.transaction(async txn => {
         const previous = await txn.get("airlabs-budget");
         const used = previous?.date === date ? previous.used : 0;
-        if (used >= AIRLABS_DAILY_LIMIT) return { allowed: false, used, limit: AIRLABS_DAILY_LIMIT, date };
+        const limit = priority === true ? AIRLABS_DAILY_LIMIT : AIRLABS_DISCOVERY_LIMIT;
+        if (used >= limit) return { allowed: false, used, limit: AIRLABS_DAILY_LIMIT, date };
         const next = { used: used + 1, limit: AIRLABS_DAILY_LIMIT, date };
         await txn.put("airlabs-budget", next);
         return { allowed: true, ...next };
@@ -270,7 +273,7 @@ export class AdminStatusStore {
       const latest = await this.storage.get("snapshot") || null;
       const airlabsBudget = await this.storage.get("airlabs-budget");
       return Response.json({ mac: latest, worker: summary("usage"), actions: summary("actions"),
-        airlabs_budget: { used: airlabsBudget?.date === today ? airlabsBudget.used : 0, limit: AIRLABS_DAILY_LIMIT, date: today } });
+        airlabs_budget: { used: airlabsBudget?.date === today ? airlabsBudget.used : 0, limit: AIRLABS_DAILY_LIMIT, discovery_limit: AIRLABS_DISCOVERY_LIMIT, date: today } });
     }
     if (pathname === "/airport-cache" && request.method === "GET") {
       const item = await this.storage.get(`cache:${searchParams.get("key")}`);

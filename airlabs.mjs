@@ -52,7 +52,7 @@ export function normalizeAirLabsArrival(row, airport) {
 }
 
 async function fetchPage(env, query) {
-  const reservation = await reserveAirLabsRequest(env);
+  const reservation = await reserveAirLabsRequest(env, query.has("flight_icao"));
   if (!reservation) return { status: 503 };
   if (!reservation.allowed) return { status: 429 };
   const started = Date.now();

@@ -120,8 +120,10 @@ try {
   assert.equal(filtered.arrivals[0].callSign, "WGN9804");
   assert.equal((await fetchAirLabsArrivals(airlabsEnv, "NRT", { airline: "WGN" })).arrivals.length, 0);
   assert.equal(offsets.length, 5);
-  for (let i = 5; i < 20; i++) assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, true);
+  for (let i = 5; i < 16; i++) assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, true);
   assert.equal((await reserveAirLabsRequest(airlabsEnv)).allowed, false);
+  for (let i = 16; i < 20; i++) assert.equal((await reserveAirLabsRequest(airlabsEnv, true)).allowed, true);
+  assert.equal((await reserveAirLabsRequest(airlabsEnv, true)).allowed, false);
   assert.equal((await fetchAirLabsArrivals(airlabsEnv, "HND")).status, 429);
   assert.equal(offsets.length, 5);
   const current = await handleAdminRequest(new Request(root + "/admin/api/status", {

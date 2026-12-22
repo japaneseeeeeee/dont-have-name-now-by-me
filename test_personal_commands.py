@@ -1001,6 +1001,32 @@ class PersonalCommandTests(unittest.IsolatedAsyncioTestCase):
             clock.return_value = 701
             self.assertTrue(discord_bot.adsb_provider_ready("provider", "type"))
 
+    async def test_destination_registrations_use_one_batch_request(self):
+        rows = [{"hex": "899020", "lat": 35.0, "lon": 139.0, "seen_pos": 1}]
+        response = Mock(status_code=200)
+        response.json.return_value = {"ac": rows}
+        with patch.object(discord_bot, "adsb_fi_request", return_value=response) as fetch:
+            result = await discord_bot.lookup_destination_registrations(["899020", "71bf32", "899020"])
+        fetch.assert_called_once_with("/v2/icao/71bf32,899020")
+        self.assertEqual([row["hex"] for row in result], ["899020"])
+        self.assertTrue(result[0]["_position_timestamp_verified"])
+
+    async def test_wide_type_refresh_waits_and_does_not_reuse_old_position(self):
+        now = 1800000000
+        aircraft = {"hex": "aaf256", "lat": 35.0, "lon": 139.0, "_position_observed_at": now}
+        with (patch.object(discord_bot, "_destination_wide_cache", {}),
+              patch.object(discord_bot.time, "time", return_value=now) as clock,
+              patch.object(discord_bot, "lookup_destination_aircraft", AsyncMock(return_value=[aircraft])) as query):
+            self.assertEqual(await discord_bot.lookup_destination_wide_type("MD11"), [aircraft])
+            clock.return_value = now + 120
+            self.assertEqual(await discord_bot.lookup_destination_wide_type("MD11"), [aircraft])
+            clock.return_value = now + 240
+            self.assertIsNone(await discord_bot.lookup_destination_wide_type("MD11"))
+            self.assertEqual(query.await_count, 1)
+            clock.return_value = now + 360
+            await discord_bot.lookup_destination_wide_type("MD11")
+            self.assertEqual(query.await_count, 2)
+
     def test_adsb_fi_global_lookup_succeeds_without_other_providers(self):
         aircraft = {"hex": "aaf256", "flight": "WGN9804", "t": "MD11", "lat": 35, "lon": 115}
         response = Mock(status_code=200)

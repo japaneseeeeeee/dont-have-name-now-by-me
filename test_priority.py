@@ -787,6 +787,13 @@ class PriorityTests(unittest.TestCase):
                 monitor.PERSONAL_DETECTION_HISTORY_PATH = old_path
                 monitor.PERSONAL_HISTORY_LIMIT_PER_USER = old_limit
 
+    def test_webhook_credentials_are_redacted_in_error_details(self):
+        message = "https://discord.com/api/webhooks/1234567890/example-secret_123 failed HTTP 503"
+        sanitized = monitor.redact_webhook_credentials(message)
+        self.assertIn("[redacted]", sanitized)
+        self.assertNotIn("example-secret_123", sanitized)
+        self.assertIn("503", sanitized)
+
     def test_system_alert_queue_has_six_hour_cooldown(self):
         with tempfile.TemporaryDirectory() as directory:
             old_events = monitor.SYSTEM_ALERT_EVENTS_PATH

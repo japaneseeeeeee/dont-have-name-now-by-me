@@ -275,6 +275,10 @@ def is_inside_bbox(aircraft, bbox):
     return lamin <= lat <= lamax and lomin <= lon <= lomax
 
 
+def redact_webhook_credentials(value):
+    return re.sub(r"(/api(?:/v\d+)?/webhooks/\d+/)[A-Za-z0-9._-]+", r"\1[redacted]", str(value), flags=re.I)
+
+
 def request_with_retry(method, url, **kwargs):
     """requestsのリクエストをリトライ付きで実行する。"""
     kwargs.setdefault("timeout", REQUEST_TIMEOUT)
@@ -289,13 +293,13 @@ def request_with_retry(method, url, **kwargs):
                 wait = RETRY_BACKOFF_SECONDS * attempt
                 logger.warning(
                     "リクエスト失敗(%s, %d/%d回目): %s -> %d秒後にリトライ",
-                    url, attempt, MAX_RETRIES, exc, wait,
+                    redact_webhook_credentials(url), attempt, MAX_RETRIES, redact_webhook_credentials(exc), wait,
                 )
                 time.sleep(wait)
             else:
                 logger.error(
                     "リクエスト失敗(%s, %d/%d回目、リトライ上限到達): %s",
-                    url, attempt, MAX_RETRIES, exc,
+                    redact_webhook_credentials(url), attempt, MAX_RETRIES, redact_webhook_credentials(exc),
                 )
 
     raise last_exc
@@ -827,7 +831,7 @@ def queue_system_alert(service, summary, detail="", status_code=None, now=None, 
         return False
     event = {
         "event_key": alert_key, "service": str(service), "summary": str(summary),
-        "detail": str(detail)[:800], "status_code": status_code, "detected_at": now,
+        "detail": redact_webhook_credentials(detail)[:800], "status_code": status_code, "detected_at": now,
         "severity": str(severity or "error"),
     }
     path = SYSTEM_ALERT_EVENTS_PATH
@@ -1334,13 +1338,14 @@ def fetch_fallback_callsign(icao24):
     if cached:
         return value
     callsign = ""
-    try:
-        response = tracked_get(
-            f"https://api.adsb.lol/v2/hex/{key}",
-            timeout=CALLSIGN_TIMEOUT,
-            headers={"User-Agent": "aircraft-alert/1.0"},
-        )
-        if response.status_code == 200:
+    for base in ("https://opendata.adsb.fi/api", "https://api.adsb.lol"):
+        try:
+            headers = {"User-Agent": "aircraft-alert/1.0"}
+            if base.endswith("adsb.lol") and os.environ.get("ADSB_LOL_API_KEY"):
+                headers["x-api-key"] = os.environ["ADSB_LOL_API_KEY"]
+            response = tracked_get(f"{base}/v2/hex/{key}", timeout=CALLSIGN_TIMEOUT, headers=headers)
+            if response.status_code != 200:
+                continue
             aircraft = next((
                 item for item in (response.json().get("ac") or [])
                 if str(item.get("hex") or "").strip().lower() == key
@@ -1348,8 +1353,10 @@ def fetch_fallback_callsign(icao24):
             if not any(isinstance((aircraft or {}).get(field), (int, float))
                        and (aircraft or {})[field] > FLIGHT_DATA_STALE_SECONDS for field in ("seen", "seen_pos")):
                 callsign = str((aircraft or {}).get("flight") or (aircraft or {}).get("callsign") or "").strip().upper()
-    except (requests.RequestException, ValueError, AttributeError):
-        callsign = ""
+            if callsign:
+                break
+        except (requests.RequestException, ValueError, AttributeError):
+            continue
     lifetime = CALLSIGN_CACHE_SECONDS if callsign else CALLSIGN_NEGATIVE_CACHE_SECONDS
     _callsign_cache[key] = (time.monotonic() + lifetime, callsign)
     if callsign:
@@ -1872,7 +1879,7 @@ def notify_discord(icao24, entry, aircraft, webhook_url, region_name, repeat=Fal
         record_event("server_notification_sent")
         return True
     except requests.exceptions.RequestException as exc:
-        logger.error("Discord通知に失敗しました(%s): %s", label, exc)
+        logger.error("Discord通知に失敗しました(%s): %s", label, redact_webhook_credentials(exc))
         status = getattr(getattr(exc, "response", None), "status_code", None)
         queue_system_alert("Discord", "航空機通知の送信に失敗", str(exc), status)
         record_event("server_notification_failed")

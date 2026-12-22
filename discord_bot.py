@@ -192,6 +192,8 @@ ADSB_FI_BASE = "https://opendata.adsb.fi/api"
 _adsb_fi_lock = threading.Lock()
 _adsb_fi_next_request = 0.0
 _adsb_provider_retry_at = {}
+_destination_wide_cache = {}
+_destination_secondary_retry_at = 0.0
 HTTP_HEADERS = {"User-Agent": "aircraft-alert-bot/1.0"}
 DESTINATION_CALLSIGN_CACHE_SECONDS = 90
 _destination_callsign_evidence_cache = {}
@@ -3317,6 +3319,38 @@ async def lookup_destination_aircraft(kind, value):
         return None
 
 
+async def lookup_destination_registrations(icaos):
+    """登録機はadsb.fiの複数ICAO照会でまとめて取得する。"""
+    wanted = sorted({str(icao).lower() for icao in icaos if HEX6.fullmatch(str(icao))})
+    if not wanted:
+        return []
+    try:
+        rows = []
+        for start in range(0, len(wanted), 50):
+            group = wanted[start:start + 50]
+            response = await asyncio.to_thread(adsb_fi_request, "/v2/icao/" + ",".join(group))
+            response.raise_for_status()
+            for row in response.json().get("ac") or []:
+                if str(row.get("hex") or "").strip().lower() in group:
+                    rows.append(with_position_time(dict(row, _destination_source="adsb.fi"), time.time()))
+        return rows
+    except (requests.RequestException, ValueError, AttributeError):
+        return None
+
+
+async def lookup_destination_wide_type(aircraft_type):
+    """広域機種照会を6分間隔にし、古くなった位置は通知判定に使用しない。"""
+    now = time.time()
+    previous = _destination_wide_cache.get(aircraft_type)
+    if previous and now - previous[0] < 360 and now >= previous[0]:
+        if now - previous[0] > 180 or previous[1] is None:
+            return None
+        return [row for row in previous[1] if valid_live_aircraft(row, now)]
+    rows = await lookup_destination_aircraft("type", aircraft_type)
+    _destination_wide_cache[aircraft_type] = (now, rows)
+    return rows
+
+
 async def lookup_destination_area(destination, cache):
     airport = await asyncio.to_thread(resolve_destination_airport, destination)
     if airport is None:
@@ -3332,7 +3366,7 @@ async def lookup_destination_area(destination, cache):
             logger.warning("行き先監視の空港周辺データを取得できません: %s", destination)
             cache[point] = None
     rows = cache[point]
-    return None if rows is None else [dict(row, _destination_source="adsb.fi") for row in rows]
+    return None if rows is None else [dict(row, _destination_source="adsb.fi", _destination_coverage="area_only") for row in rows]
 
 
 def with_position_time(aircraft, now):
@@ -3519,7 +3553,7 @@ async def find_fleet_destination_candidates(rules_by_type, area_cache, lookup_ch
     for aircraft_type, airline_rules in rules_by_type.items():
         if not re.fullmatch(r"[A-Z][A-Z0-9]{1,3}", aircraft_type):
             continue
-        wide_rows = await lookup_destination_aircraft("type", aircraft_type)
+        wide_rows = await lookup_destination_wide_type(aircraft_type)
         wide_matches = match_fleet_destination_aircraft(wide_rows or [], aircraft_type)
         area_matches = {}
         for airline, rules in airline_rules.items():
@@ -3967,6 +4001,17 @@ async def _destination_alert_dispatch_once():
                 rules_by_type.setdefault(rule["type"], {}).setdefault(rule["airline"], []).append(rule)
             continue
         rules_by_icao.setdefault(str(rule.get("icao24") or "").lower(), []).append(rule)
+    # 7機を個別に照会する代わりに、一つの公開APIで全登録機の位置を確認する。
+    registration_batch = await lookup_destination_registrations(rules_by_icao) if len(rules_by_icao) > 1 else None
+    batch_matches = {destination_aircraft_hex(row): row for row in registration_batch or [] if destination_aircraft_hex(row)}
+    global _destination_secondary_retry_at
+    now = time.time()
+    missing_icaos = sorted(set(rules_by_icao) - set(batch_matches))
+    secondary_icao = None
+    if registration_batch is not None and missing_icaos and now >= _destination_secondary_retry_at:
+        # 別の提供元で補完する機体を順に切り替え、無料枠の消費を抑える。
+        secondary_icao = missing_icaos[int(now // 600) % len(missing_icaos)]
+        _destination_secondary_retry_at = now + 600
     candidates = await find_fleet_destination_candidates(rules_by_type, area_cache, lookup_checks)
     monitor_candidates = await asyncio.to_thread(
         monitor_destination_candidates, [rule for rule in rules if rule["id"] in outcomes], time.time(),
@@ -3989,11 +4034,20 @@ async def _destination_alert_dispatch_once():
         if icao24 in candidates:
             existing_ids = {rule["id"] for rule in candidates[icao24][1]}
             for rule in aircraft_rules:
-                coverage = "area_only" if candidates[icao24][0].get("_destination_source") in {"adsb.fi", "OpenSky"} else None
+                coverage = "area_only" if candidates[icao24][0].get("_destination_source") == "OpenSky" or candidates[icao24][0].get("_destination_coverage") == "area_only" else None
                 lookup_checks[rule["id"]] = (True, coverage)
             candidates[icao24][1].extend(rule for rule in aircraft_rules if rule["id"] not in existing_ids)
             continue
-        rows = await lookup_destination_aircraft("hex", icao24)
+        if registration_batch is None:
+            rows = await lookup_destination_aircraft("hex", icao24)
+        elif icao24 in batch_matches:
+            rows = [batch_matches[icao24]]
+        elif icao24 == secondary_icao:
+            rows = await lookup_destination_aircraft("hex", icao24)
+            if rows is None:
+                rows = []  # 一括照会は成功しているため、少なくともadsb.fiでは確認済み。
+        else:
+            rows = []
         aircraft = next((row for row in rows or [] if destination_aircraft_hex(row) == icao24), None)
         for rule in aircraft_rules:
             checked, coverage = rows is not None, None
@@ -4175,7 +4229,11 @@ async def destination_alert_dispatch():
     """外部APIの一時障害が起きても、次の周期で目的地通知を再開する。"""
     try:
         await _destination_alert_dispatch_once()
-        record_event("destination_scan_ok")
+        record_event("destination_scan_completed")
+        if any(status == "data_failed" for _, status, _ in _destination_rule_checks.values()):
+            record_event("destination_scan_degraded")
+        else:
+            record_event("destination_scan_ok")
     except asyncio.CancelledError:
         raise
     except AdsbUnavailableError as exc:

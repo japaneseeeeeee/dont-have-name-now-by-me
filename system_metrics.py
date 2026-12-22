@@ -2,11 +2,13 @@
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 JST = timezone(timedelta(hours=9))
@@ -64,6 +66,12 @@ def _connect():
             """CREATE TABLE IF NOT EXISTS events (
                 bucket TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL,
                 last_at REAL NOT NULL, PRIMARY KEY (bucket, kind)
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS adsb_limits (
+                service TEXT PRIMARY KEY, utc_day INTEGER NOT NULL, used INTEGER NOT NULL,
+                next_at REAL NOT NULL, blocked_until REAL NOT NULL, reason TEXT NOT NULL
             )"""
         )
         with connection:
@@ -134,16 +142,104 @@ def tracked_request(method, url, **kwargs):
         record_api(service, status, time.monotonic() - started)
 
 
+ADSB_SERVICES = {"adsb.fi", "adsb.lol", "adsb.one"}
+ADSB_LOL_KEYLESS_DAILY_LIMIT = 450
+
+
+def reserve_adsb_request(service, now=None):
+    """Macの監視とBotで同じ利用枠・再試行時刻を共有する。"""
+    if service not in ADSB_SERVICES or os.environ.get("AIRCRAFT_METRICS_DISABLED") == "1":
+        return 0, ""
+    now = time.time() if now is None else now
+    day = int(now // 86400)
+    day_end = (day + 1) * 86400
+    try:
+        with _connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT utc_day,used,next_at,blocked_until,reason FROM adsb_limits WHERE service=?", (service,)).fetchone()
+            if row:
+                old_day, used, next_at, blocked_until, reason = row
+                if old_day != day:
+                    used = 0
+            else:
+                used = 0
+                next_at = blocked_until = 0
+                reason = ""
+                if service == "adsb.lol":
+                    used = db.execute("SELECT COALESCE(SUM(attempts),0) FROM usage WHERE service=? AND bucket>=? AND bucket<?",
+                                      (service, _bucket(day * 86400), _bucket(day_end))).fetchone()[0]
+                previous = db.execute("SELECT last_status,last_at FROM usage WHERE service=? ORDER BY last_at DESC LIMIT 1", (service,)).fetchone()
+                if previous and previous[0] in {"401", "403"} and now - previous[1] < 21600:
+                    blocked_until, reason = previous[1] + 21600, "アクセス制限"
+            if service == "adsb.lol" and used >= ADSB_LOL_KEYLESS_DAILY_LIMIT and not os.environ.get("ADSB_LOL_API_KEY"):
+                blocked_until = max(blocked_until, day_end)
+                reason = "日次上限"
+            if blocked_until > now:
+                db.execute("INSERT OR REPLACE INTO adsb_limits VALUES (?,?,?,?,?,?)",
+                           (service, day, used, next_at, blocked_until, reason))
+                return blocked_until - now, reason
+            if next_at > now:
+                return next_at - now, "間隔調整"
+            spacing = 1.3 if service == "adsb.fi" else 1.05
+            db.execute("INSERT OR REPLACE INTO adsb_limits VALUES (?,?,?,?,?,?)",
+                       (service, day, used + 1, now + spacing, 0, ""))
+        return 0, ""
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _warn(exc)
+        return 60, "利用枠集計待ち"
+
+
+def note_adsb_response(service, response, now=None):
+    if service not in ADSB_SERVICES or os.environ.get("AIRCRAFT_METRICS_DISABLED") == "1":
+        return
+    now = time.time() if now is None else now
+    status = response.status_code
+    if status not in (401, 403, 429):
+        return
+    if status == 429:
+        retry = response.headers.get("Retry-After")
+        try:
+            delay = float(retry)
+        except (ValueError, TypeError):
+            try:
+                delay = parsedate_to_datetime(retry).timestamp() - now
+            except (ValueError, TypeError, OverflowError):
+                delay = (int(now // 86400) + 1) * 86400 - now if service == "adsb.lol" else 60
+        delay = max(60, delay)
+        reason = "利用制限"
+    else:
+        delay, reason = 21600, "アクセス制限"
+    try:
+        with _connect() as db:
+            db.execute("UPDATE adsb_limits SET blocked_until=MAX(blocked_until,?),reason=? WHERE service=?",
+                       (now + delay, reason, service))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _warn(exc)
+
+
 def tracked_get(url, **kwargs):
     import requests
+    service = service_for_url(url)
+    delay, reason = reserve_adsb_request(service)
+    if reason == "間隔調整" and delay <= 5:
+        time.sleep(delay + 0.05)
+        delay, reason = reserve_adsb_request(service)
+    if delay > 0:
+        response = requests.Response()
+        response.status_code = 429
+        response.url = str(url)
+        response.headers["Retry-After"] = str(math.ceil(delay))
+        response._content = b"Provider retry postponed locally"
+        return response
     started = time.monotonic()
     status = "通信失敗"
     try:
         response = requests.get(url, **kwargs)
         status = response.status_code
+        note_adsb_response(service, response)
         return response
     finally:
-        record_api(service_for_url(url), status, time.monotonic() - started)
+        record_api(service, status, time.monotonic() - started)
 
 
 def usage_snapshot(now=None):
@@ -176,6 +272,9 @@ def usage_snapshot(now=None):
                     for key, value in (("attempts", attempts), ("success", success), ("errors", errors),
                                        ("limited", limited), ("duration", duration)):
                         provider[key] += value
+            for service, blocked_until, reason in db.execute("SELECT service,blocked_until,reason FROM adsb_limits WHERE blocked_until>?", (now,)):
+                if service in providers:
+                    providers[service].update(retry_at=blocked_until, retry_reason=reason)
             data["providers"] = sorted(providers.values(), key=lambda item: (-item["attempts"], item["name"]))
             data["days"] = [days.get((today - timedelta(days=i)).isoformat(),
                                      {"date": (today - timedelta(days=i)).isoformat(), "attempts": 0, "errors": 0})
